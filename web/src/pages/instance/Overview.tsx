@@ -147,7 +147,7 @@ function SubscriptionCard({ inst, admin, onRenew }: { inst: AnyInstance; admin?:
           <div className="border-t border-line pt-4">
             <div className="flex flex-col gap-2.5 lg:flex-row lg:items-center lg:justify-between">
               <div className="grid w-full grid-cols-2 gap-2 sm:flex sm:flex-wrap">
-                <Button className={btn} onClick={onRenew}>
+                <Button className={btn} disabled={inst.status === 'CREATING'} onClick={onRenew}>
                   {t('settings.renew')}
                 </Button>
                 <Button className={btn} loading={autoRenew.isPending} onClick={() => void toggleAutoRenew()}>

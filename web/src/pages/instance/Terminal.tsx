@@ -4,7 +4,7 @@ import { Popover } from '@base-ui/react/popover';
 import { FitAddon } from '@xterm/addon-fit';
 import { Terminal as XTerm, type ITheme } from '@xterm/xterm';
 import '@xterm/xterm/css/xterm.css';
-import { ClipboardPaste, Copy, Download, Eraser, Maximize2, Minimize2, Minus, OctagonX, Plus, RefreshCw, RotateCcw, Settings2, SquareTerminal, TextSelect, X } from 'lucide-react';
+import { ClipboardPaste, Copy, Download, Eraser, GripVertical, Maximize2, Minimize2, Minus, OctagonX, Plus, RefreshCw, RotateCcw, Settings2, SquareTerminal, TextSelect, X } from 'lucide-react';
 import { useEffect, useImperativeHandle, useRef, useState, useSyncExternalStore, type Ref } from 'react';
 import { createPortal } from 'react-dom';
 import type { DockSession } from '@/components/TerminalDock';
@@ -481,8 +481,8 @@ function TerminalWindow({ session, status, onStatus, onUpdate }: { session: Dock
   );
 }
 
-/** 缩小后的小窗口：简约的小条（状态点、图标、主机名），拖动改变位置，单击打开终端，叉号关闭连接 */
-function MiniWindow({ session, status, index, onRestore, onClose, onMoved }: { session: DockSession; status: Status; index: number; onRestore: () => void; onClose: () => void; onMoved: (pos: { x: number; y: number }) => void }) {
+/** 缩小后的小窗口：三段式悬浮胶囊（拖拽手柄 | 状态点、终端图标与名称 | 关闭），拖动改变位置，单击展开，叉号断开 */
+function MiniWindow({ session, status, index, showHost, onRestore, onClose, onMoved }: { session: DockSession; status: Status; index: number; showHost: boolean; onRestore: () => void; onClose: () => void; onMoved: (pos: { x: number; y: number }) => void }) {
   const { t } = useI18n();
   const ref = useRef<HTMLDivElement>(null);
   // 从会话里恢复上次拖动到的位置（小窗口在打开终端时会卸载，位置保存在会话上）
@@ -503,13 +503,15 @@ function MiniWindow({ session, status, index, onRestore, onClose, onMoved }: { s
       ref={ref}
       role="button"
       tabIndex={0}
-      title={t('terminal.restore')}
+      data-no-press
+      title={`${t('terminal.title', { name: session.hostname })} · ${t('terminal.restoreHint')}`}
       aria-label={t('terminal.restore')}
       // 未拖动过时停靠在右下角，多个小窗口向上排列
-      style={pos ? { left: pos.x, top: pos.y } : { right: 20, bottom: 20 + index * 52 }}
+      style={pos ? { left: pos.x, top: pos.y } : { right: 20, bottom: 20 + index * 56 }}
       className={cn(
-        'group fixed z-[60] flex h-11 w-64 max-w-[calc(100vw-2.5rem)] touch-none items-center gap-2.5 rounded-lg border border-line bg-surface pr-1.5 pl-3.5 text-fg shadow-md outline-none select-none',
-        'cursor-pointer transition-[border-color,box-shadow] duration-150 hover:border-line-strong hover:shadow-md focus-visible:ring-3 focus-visible:ring-ring active:cursor-grabbing',
+        'group fixed z-[60] flex h-11 w-fit max-w-[calc(100vw-2rem)] touch-none items-center rounded-2xl border border-line/90 bg-surface/95 text-fg backdrop-blur-md outline-none select-none',
+        'shadow-[0_8px_24px_-6px_rgba(15,23,42,0.12),0_2px_6px_-2px_rgba(15,23,42,0.06)] dark:shadow-[0_10px_28px_-6px_rgba(0,0,0,0.65)]',
+        'cursor-pointer transition-[border-color,box-shadow,background-color] duration-150 hover:border-line-strong hover:bg-surface focus-visible:ring-3 focus-visible:ring-ring active:cursor-grabbing',
       )}
       onPointerDown={(e) => {
         if (e.button !== 0) return;
@@ -536,12 +538,31 @@ function MiniWindow({ session, status, index, onRestore, onClose, onMoved }: { s
       }}
       onKeyDown={(e) => (e.key === 'Enter' || e.key === ' ') && onRestore()}
     >
-      {/* 简约样式：状态圆点（悬停显示状态文字）+ 终端图标 + 主机名 */}
-      <span className={statusDot(status)} title={t(`terminal.status.${status}`)} aria-label={t(`terminal.status.${status}`)} />
-      <SquareTerminal className="size-[18px] shrink-0 text-fg-2" />
-      <span className="min-w-0 flex-1 truncate font-mono text-sm font-medium text-fg">{session.hostname}</span>
+      {/* 左侧拖拽手柄 */}
+      <span className="flex h-full items-center pr-2.5 pl-3.5 text-fg-4" aria-hidden>
+        <GripVertical className="size-3.5" />
+      </span>
+      <span className="h-4.5 w-px shrink-0 bg-line" aria-hidden />
+      {/* 中间状态点 + 终端图标 + 名称 */}
+      <span className="flex min-w-0 items-center gap-2 px-3.5">
+        <span
+          className={cn(
+            'size-2 shrink-0 rounded-full',
+            status === 'connected' ? 'bg-success' : status === 'connecting' ? 'animate-pulse bg-warning' : 'bg-fg-4',
+          )}
+          title={t(`terminal.status.${status}`)}
+          aria-label={t(`terminal.status.${status}`)}
+        />
+        <SquareTerminal className="size-4 shrink-0 text-fg-2" />
+        <span className={cn('text-[13px] font-medium whitespace-nowrap text-fg', showHost && 'max-w-36 truncate font-mono')}>
+          {showHost ? session.hostname : t('terminal.open')}
+        </span>
+      </span>
+      <span className="h-4.5 w-px shrink-0 bg-line" aria-hidden />
+      {/* 右侧关闭按钮 */}
       <button
         type="button"
+        data-no-press
         aria-label={t('terminal.closeSession')}
         title={t('terminal.closeSession')}
         onPointerDown={(e) => e.stopPropagation()}
@@ -549,9 +570,9 @@ function MiniWindow({ session, status, index, onRestore, onClose, onMoved }: { s
           e.stopPropagation();
           onClose();
         }}
-        className="flex size-8 shrink-0 items-center justify-center rounded-md text-fg-3 transition-colors hover:bg-surface-3 hover:text-fg"
+        className="flex h-full items-center justify-center rounded-r-2xl pr-3.5 pl-2.5 text-fg-3 transition-colors hover:bg-surface-2 hover:text-fg"
       >
-        <X className="size-4" />
+        <X className="size-3.5 stroke-[1.75]" />
       </button>
     </div>
   );
@@ -585,6 +606,7 @@ export default function TerminalWindows({
           key={s.key}
           session={s}
           index={i}
+          showHost={sessions.length > 1}
           status={status[s.key] ?? 'connecting'}
           onRestore={() => onUpdate(s.key, { minimized: false })}
           onClose={() => onClose(s.key)}

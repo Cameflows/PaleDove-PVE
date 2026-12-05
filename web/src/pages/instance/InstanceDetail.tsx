@@ -49,6 +49,7 @@ import Monitor from './Monitor';
 import Overview from './Overview';
 import Ports from './Ports';
 import Reinstall from './Reinstall';
+import { RenewalDialog } from './RenewalDialog';
 import SettingsTab from './SettingsTab';
 import Sites from './Sites';
 import Disks from './Disks';
@@ -383,6 +384,7 @@ function InstanceDetailPage({ admin }: { admin?: boolean }) {
   const { id: idParam } = useParams();
   const id = Number(idParam);
   const [params, setParams] = useSearchParams();
+  const [renewOpen, setRenewOpen] = useState(false);
   const tab = (params.get('tab') as Tab) || 'overview';
   const q = useInstance(id);
 
@@ -477,7 +479,7 @@ function InstanceDetailPage({ admin }: { admin?: boolean }) {
       {/* 错误边界：某个标签页出错时只影响内容区，头部与其他标签页仍可用；key 在切换标签页时重置 */}
       <div key={tab} className="panel-enter">
         <ErrorBoundary>
-          {tab === 'overview' && <Overview inst={inst} admin={admin} onRenew={() => setTab('settings')} />}
+          {tab === 'overview' && <Overview inst={inst} admin={admin} onRenew={() => setRenewOpen(true)} />}
           {tab === 'monitor' && <Monitor inst={inst} />}
           {tab === 'console' && <Suspense fallback={<PageLoading />}><Console inst={inst} /></Suspense>}
           {tab === 'ports' && nat && <Ports inst={inst} />}
@@ -485,11 +487,12 @@ function InstanceDetailPage({ admin }: { admin?: boolean }) {
           {tab === 'snapshots' && <Snapshots inst={inst} />}
           {tab === 'disks' && <Disks inst={inst} admin={admin} />}
           {tab === 'reinstall' && <Reinstall inst={inst} />}
-          {tab === 'settings' && <SettingsTab inst={inst} admin={admin} />}
+          {tab === 'settings' && <SettingsTab inst={inst} admin={admin} onRenew={() => setRenewOpen(true)} />}
           {tab === 'tasks' && <Tasks inst={inst} />}
           {tab === 'admin' && admin && 'node' in inst && <AdminPanel inst={inst} />}
         </ErrorBoundary>
       </div>
+      {!admin && <RenewalDialog inst={inst} open={renewOpen} onClose={() => setRenewOpen(false)} />}
     </>
   );
 }
