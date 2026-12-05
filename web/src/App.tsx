@@ -48,12 +48,12 @@ import {
   clearThemeHandoffKey,
   handoffToThemeIfNeeded,
   readThemeHandoffKey,
-  shouldThemeHandleTarget,
+  resolveTargetTheme,
   ThemeAwareRedirect,
   themeHandoffKey,
   writeThemeHandoffKey,
 } from './lib/theme-handoff';
-import { consoleRedirect, LEGACY_CONSOLE_PATHS } from './shared/index';
+import { classifyThemeArea, consoleRedirect, DEFAULT_THEME_SHORT, LEGACY_CONSOLE_PATHS } from './shared/index';
 
 // 页面按路由拆分：首屏只加载布局和当前页，其余在访问时下载；加载函数与预加载共用（lib/routes.ts）
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -235,10 +235,17 @@ export default function App() {
     if (!meta) { meta = document.createElement('meta'); meta.name = 'description'; document.head.append(meta); }
     meta.content = site.customDescription;
   }, [site?.customDescription]);
+  // 同步 HTML 区域与主题属性，供全局自定义 CSS 使用 :root[data-pd-area="public|auth|console|admin"] 定向定制样式
+  useEffect(() => {
+    const root = document.documentElement;
+    root.dataset.pdArea = classifyThemeArea(location.pathname);
+    root.dataset.pdTheme = DEFAULT_THEME_SHORT;
+  }, [location.pathname]);
   // 同步判定当前路由是否需要交由服务端自定义主题渲染；命中时在渲染期即拦截，避免内置登录/公开页闪现
   const currentTarget = `${location.pathname}${location.search}`;
-  const themeCovered = !!site && shouldThemeHandleTarget(currentTarget, site);
-  const currentHandoffKey = site && themeCovered ? themeHandoffKey(site.theme, location.pathname) : '';
+  const targetTheme = site ? resolveTargetTheme(currentTarget, site) : null;
+  const themeCovered = targetTheme !== null;
+  const currentHandoffKey = targetTheme ? themeHandoffKey(targetTheme, location.pathname) : '';
   const pendingThemeHandoff = Boolean(currentHandoffKey && readThemeHandoffKey() !== currentHandoffKey);
 
   useLayoutEffect(() => {

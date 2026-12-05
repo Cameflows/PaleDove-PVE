@@ -21,6 +21,7 @@ import {
   type AdminThemesDTO,
   type PublicThemeDTO,
   type ThemeArea,
+  type ThemeAreaRouteRule,
   type ThemeConfiguration,
   type ThemeI18nText,
   type ThemeItemDTO,
@@ -97,6 +98,22 @@ const configurationSchema = z.object({
   data: z.union([z.array(managedFieldSchema).max(200), z.string().max(500_000), z.null()]).optional(),
 });
 
+const entryPathSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .max(256)
+  .refine((p) => {
+    const clean = p.replace(/\\/g, '/').replace(/^\.\//, '').replace(/^\/+/, '');
+    const parts = clean.split('/');
+    return (
+      clean.startsWith('dist/')
+      && /\.html?$/i.test(clean)
+      && !clean.includes('\0')
+      && !parts.some((seg) => !seg || seg === '.' || seg === '..')
+    );
+  });
+
 const manifestSchema = z.object({
   name: i18nTextRequired,
   short: z
@@ -117,6 +134,14 @@ const manifestSchema = z.object({
   areas: z.array(z.enum(THEME_AREAS)).min(1).max(4).optional(),
   routes: z.array(routePatternSchema).max(50).optional(),
   excludeRoutes: z.array(routePatternSchema).max(50).optional(),
+  entries: z
+    .object({
+      public: entryPathSchema.optional(),
+      auth: entryPathSchema.optional(),
+      console: entryPathSchema.optional(),
+      admin: entryPathSchema.optional(),
+    })
+    .optional(),
   configuration: configurationSchema.optional(),
 });
 
@@ -198,10 +223,22 @@ async function readThemeDirectory(dir: string, expectedFolderName: string): Prom
       const indexHtml = resolve(dir, 'dist', 'index.html');
       const indexStat = await lstat(indexHtml).catch(() => null);
       if (!indexStat?.isFile()) return null;
+      const entries: Partial<Record<ThemeArea, string>> = {};
+      if (parsed.data.entries) {
+        for (const area of THEME_AREAS) {
+          const rawEntry = parsed.data.entries[area];
+          if (!rawEntry) continue;
+          const relEntry = normalizeRelativeAssetPath(rawEntry);
+          if (!relEntry) continue;
+          const entryStat = await lstat(resolve(dir, relEntry)).catch(() => null);
+          if (entryStat?.isFile()) entries[area] = relEntry;
+        }
+      }
       const dirStat = await lstat(dir);
       const manifest: ThemeManifest = {
         ...parsed.data,
         areas: parsed.data.areas ? [...new Set(parsed.data.areas)] : [...DEFAULT_THEME_AREAS],
+        entries: Object.keys(entries).length ? entries : undefined,
         configuration: normalizeConfiguration(parsed.data.short, parsed.data.configuration) ?? undefined,
       };
       return {
@@ -247,16 +284,17 @@ function previewUrlFor(item: InstalledThemeDisk): string | null {
   return `/themes/${encodeURIComponent(item.short)}/${rel}?v=${encodeURIComponent(item.updatedAt)}`;
 }
 
-function builtinThemeDTO(active: boolean): ThemeItemDTO {
+function builtinThemeDTO(active: boolean, assignedAreas: ThemeArea[]): ThemeItemDTO {
   return {
     short: DEFAULT_THEME_SHORT,
     builtin: true,
     active,
+    assignedAreas,
     manifestFile: null,
     name: { 'zh-CN': 'PaleDove 默认主题', en: 'PaleDove Default Theme' },
     description: {
-      'zh-CN': '系统内置的默认响应式界面，完整包含公开商城、用户控制台与管理后台。',
-      en: 'Built-in responsive interface covering storefront, user console, and admin panel.',
+      'zh-CN': '系统内置的默认响应式界面，完整包含公开商城、交易市场、用户控制台与管理后台。',
+      en: 'Built-in responsive interface covering storefront, marketplace, user console, and admin panel.',
     },
     version: 'builtin',
     author: 'PaleDove',
@@ -265,17 +303,19 @@ function builtinThemeDTO(active: boolean): ThemeItemDTO {
     areas: ['public', 'auth', 'console', 'admin'],
     routes: [],
     excludeRoutes: [],
+    entries: {},
     configuration: null,
     updatedAt: null,
   };
 }
 
-function toThemeItemDTO(item: InstalledThemeDisk, activeShort: string): ThemeItemDTO {
+function toThemeItemDTO(item: InstalledThemeDisk, activeShort: string, assignedAreas: ThemeArea[]): ThemeItemDTO {
   const m = item.manifest;
   return {
     short: item.short,
     builtin: false,
-    active: item.short === activeShort,
+    active: item.short === activeShort || assignedAreas.length > 0,
+    assignedAreas,
     manifestFile: item.manifestFile,
     name: m.name,
     description: m.description ?? '',
@@ -286,6 +326,7 @@ function toThemeItemDTO(item: InstalledThemeDisk, activeShort: string): ThemeIte
     areas: m.areas ?? [...DEFAULT_THEME_AREAS],
     routes: m.routes ?? [],
     excludeRoutes: m.excludeRoutes ?? [],
+    entries: m.entries ?? {},
     configuration: m.configuration ?? null,
     updatedAt: item.updatedAt,
   };
@@ -365,41 +406,102 @@ export function mergeThemeManagedValues(
   return { values, publicValues };
 }
 
-/** 读取当前实际生效的主题及运行时信息（若配置的主题目录不存在则安全回退到 default） */
+/** 读取当前实际生效的主题及运行时信息（支持全局主题与按区域独立绑定，目录缺失时安全回退到 default） */
 export async function getActiveThemeRuntime() {
   const [state, installed] = await Promise.all([getSetting('themes'), getInstalledThemesMap()]);
   const disk = state.active !== DEFAULT_THEME_SHORT ? installed.get(state.active) ?? null : null;
   const effectiveShort = disk ? disk.short : DEFAULT_THEME_SHORT;
-  const effectiveAreas: ThemeArea[] = disk
+  const primaryAreas: ThemeArea[] = disk
     ? (state.activeAreasOverride?.length ? state.activeAreasOverride : (disk.manifest.areas ?? [...DEFAULT_THEME_AREAS]))
     : ['public', 'auth', 'console', 'admin'];
+
+  const configuredAreaThemes = state.areaThemes && typeof state.areaThemes === 'object' ? state.areaThemes : {};
+  const areaThemes = {} as Record<ThemeArea, string>;
+  const areaRules = {} as Record<ThemeArea, ThemeAreaRouteRule>;
+
+  for (const area of THEME_AREAS) {
+    let targetDisk: InstalledThemeDisk | null = null;
+    if (Object.hasOwn(configuredAreaThemes, area)) {
+      const candidate = configuredAreaThemes[area];
+      if (candidate && candidate !== DEFAULT_THEME_SHORT) {
+        targetDisk = installed.get(candidate) ?? null;
+      }
+    } else if (disk && primaryAreas.includes(area)) {
+      targetDisk = disk;
+    }
+
+    if (targetDisk) {
+      areaThemes[area] = targetDisk.short;
+      areaRules[area] = {
+        theme: targetDisk.short,
+        routes: targetDisk.manifest.routes ?? [],
+        excludeRoutes: targetDisk.manifest.excludeRoutes ?? [],
+      };
+    } else {
+      areaThemes[area] = DEFAULT_THEME_SHORT;
+      areaRules[area] = { theme: DEFAULT_THEME_SHORT, routes: [], excludeRoutes: [] };
+    }
+  }
+
+  const effectivePrimaryAreas = disk
+    ? THEME_AREAS.filter((a) => areaThemes[a] === disk.short)
+    : THEME_AREAS.filter((a) => areaThemes[a] === DEFAULT_THEME_SHORT);
+
   return {
     state,
     disk,
+    installed,
     short: effectiveShort,
-    areas: effectiveAreas,
+    areas: effectivePrimaryAreas.length ? effectivePrimaryAreas : primaryAreas,
+    areaThemes,
+    areaRules,
     routes: disk?.manifest.routes ?? [],
     excludeRoutes: disk?.manifest.excludeRoutes ?? [],
   };
 }
 
-/** 面向 /api/public/config 与 /api/public/theme 的公开主题数据 */
-export async function getPublicThemeInfo(): Promise<PublicThemeDTO & { customTitle: string; customDescription: string }> {
+/** 解析指定主题在目标区域对应的入口 HTML 绝对路径（未声明 entries 时回退到 dist/index.html） */
+export function resolveThemeAreaEntryPath(disk: InstalledThemeDisk, area: ThemeArea): string {
+  const customRel = disk.manifest.entries?.[area];
+  if (customRel) {
+    const candidate = resolve(disk.dir, customRel);
+    if (existsSync(candidate)) return candidate;
+  }
+  return resolve(disk.dir, 'dist', 'index.html');
+}
+
+/** 面向 /api/public/config 与 /api/public/theme 的公开主题数据（支持按 short 或 area 读取对应主题的动态配置） */
+export async function getPublicThemeInfo(query?: {
+  short?: string;
+  area?: ThemeArea;
+}): Promise<PublicThemeDTO & { customTitle: string; customDescription: string }> {
   const runtime = await getActiveThemeRuntime();
+  let targetDisk = runtime.disk;
+  if (query?.short && query.short !== DEFAULT_THEME_SHORT) {
+    targetDisk = runtime.installed.get(query.short) ?? targetDisk;
+  } else if (query?.area) {
+    const areaShort = runtime.areaThemes[query.area];
+    targetDisk = areaShort && areaShort !== DEFAULT_THEME_SHORT ? runtime.installed.get(areaShort) ?? null : null;
+  }
+
   let settings: Record<string, unknown> = {};
-  if (runtime.disk) {
-    const cfg = runtime.disk.manifest.configuration;
+  if (targetDisk) {
+    const cfg = targetDisk.manifest.configuration;
     if (cfg && (cfg.type ?? 'managed') === 'managed' && Array.isArray(cfg.data)) {
       const needsResources = cfg.data.some((f) => isThemeResourceField(f.type));
       const validSets = needsResources ? await queryValidResourceSets() : undefined;
-      settings = mergeThemeManagedValues(cfg, runtime.state.configs[runtime.short], validSets).publicValues;
+      settings = mergeThemeManagedValues(cfg, runtime.state.configs[targetDisk.short], validSets).publicValues;
     }
   }
+
+  const resolvedShort = query?.short || query?.area ? (targetDisk?.short ?? DEFAULT_THEME_SHORT) : runtime.short;
   return {
-    theme: runtime.short,
+    theme: resolvedShort,
     areas: runtime.areas,
-    routes: runtime.routes,
-    excludeRoutes: runtime.excludeRoutes,
+    areaThemes: runtime.areaThemes,
+    areaRules: runtime.areaRules,
+    routes: targetDisk?.manifest.routes ?? runtime.routes,
+    excludeRoutes: targetDisk?.manifest.excludeRoutes ?? runtime.excludeRoutes,
     settings,
     theme_settings: settings,
     customTitle: runtime.state.customTitle,
@@ -420,19 +522,24 @@ export async function getAdminThemesOverview(): Promise<AdminThemesDTO> {
     prisma.node.findMany({ where: { enabled: true }, orderBy: [{ sortOrder: 'asc' }, { id: 'asc' }], select: { id: true, name: true, region: true } }),
   ]);
 
+  const areasFor = (short: string): ThemeArea[] => THEME_AREAS.filter((a) => runtime.areaThemes[a] === short);
+  const defaultAssigned = areasFor(DEFAULT_THEME_SHORT);
+
   const customItems = [...installed.values()]
     .sort((a, b) => a.short.localeCompare(b.short, 'en', { sensitivity: 'base' }))
-    .map((item) => toThemeItemDTO(item, runtime.short));
+    .map((item) => toThemeItemDTO(item, runtime.short, areasFor(item.short)));
 
   return {
     active: runtime.short,
     activeAreas: runtime.areas,
     activeAreasOverride: runtime.disk ? runtime.state.activeAreasOverride : null,
+    areaThemes: runtime.areaThemes,
     customTitle: runtime.state.customTitle,
     customDescription: runtime.state.customDescription,
+    customCss: runtime.state.customCss ?? '',
     customHead: runtime.state.customHead,
     customBody: runtime.state.customBody,
-    items: [builtinThemeDTO(runtime.short === DEFAULT_THEME_SHORT), ...customItems],
+    items: [builtinThemeDTO(runtime.short === DEFAULT_THEME_SHORT && defaultAssigned.length === THEME_AREAS.length, defaultAssigned), ...customItems],
     resources: {
       products: products.map((p) => ({ id: p.id, name: p.name })),
       plans: plans.map((p) => ({ id: p.id, name: p.name, subtitle: p.product.name })),
@@ -466,6 +573,17 @@ export async function installThemeZip(zipBuffer: Buffer): Promise<ThemeItemDTO> 
   const indexEntry = entries.find((e) => e.path === 'dist/index.html');
   if (!indexEntry || indexEntry.data.length === 0) {
     throw badRequest(t('theme.indexMissing'));
+  }
+
+  if (parsed.data.entries) {
+    for (const area of THEME_AREAS) {
+      const rawEntry = parsed.data.entries[area];
+      if (!rawEntry) continue;
+      const relEntry = normalizeRelativeAssetPath(rawEntry);
+      if (!relEntry || !entries.some((e) => e.path === relEntry && e.data.length > 0)) {
+        throw badRequest(t('theme.manifestInvalidField', { field: `entries.${area}` }));
+      }
+    }
   }
 
   if (parsed.data.preview && !/^https?:\/\//i.test(parsed.data.preview) && !parsed.data.preview.startsWith('/themes/')) {
@@ -508,20 +626,37 @@ export async function installThemeZip(zipBuffer: Buffer): Promise<ThemeItemDTO> 
     invalidateThemeDiskCache();
     // 若升级的是当前启用中的主题（或短名大小写发生变化），同步刷新设置缓存以通知所有进程
     const current = await getSetting('themes', true);
-    if (existingMatch && current.active.toLowerCase() === parsed.data.short.toLowerCase()) {
+    if (existingMatch) {
       const configs = { ...current.configs };
-      if (existingMatch.name !== parsed.data.short && configs[existingMatch.name] && !configs[parsed.data.short]) {
-        configs[parsed.data.short] = configs[existingMatch.name]!;
-        delete configs[existingMatch.name];
+      const nextAreaThemes = { ...(current.areaThemes ?? {}) };
+      let areaChanged = false;
+      for (const area of THEME_AREAS) {
+        if (nextAreaThemes[area]?.toLowerCase() === parsed.data.short.toLowerCase()) {
+          if (nextAreaThemes[area] !== parsed.data.short) {
+            nextAreaThemes[area] = parsed.data.short;
+            areaChanged = true;
+          }
+        }
       }
-      await setSetting('themes', { active: parsed.data.short, configs });
+      const activeHit = current.active.toLowerCase() === parsed.data.short.toLowerCase();
+      if (activeHit || areaChanged) {
+        if (existingMatch.name !== parsed.data.short && configs[existingMatch.name] && !configs[parsed.data.short]) {
+          configs[parsed.data.short] = configs[existingMatch.name]!;
+          delete configs[existingMatch.name];
+        }
+        await setSetting('themes', {
+          ...(activeHit ? { active: parsed.data.short } : {}),
+          ...(areaChanged ? { areaThemes: nextAreaThemes } : {}),
+          configs,
+        });
+      }
     }
 
     const installed = await getInstalledThemesMap(true);
     const loaded = installed.get(parsed.data.short);
     if (!loaded) throw badRequest(t('theme.installFailed'));
     const runtime = await getActiveThemeRuntime();
-    return toThemeItemDTO(loaded, runtime.short);
+    return toThemeItemDTO(loaded, runtime.short, THEME_AREAS.filter((a) => runtime.areaThemes[a] === loaded.short));
   } catch (err) {
     await rm(stagingDir, { recursive: true, force: true }).catch(() => undefined);
     if (backupDir && existsSync(backupDir)) {
@@ -532,32 +667,81 @@ export async function installThemeZip(zipBuffer: Buffer): Promise<ThemeItemDTO> 
   }
 }
 
-export async function activateTheme(short: string, areasOverride?: ThemeArea[] | null): Promise<{ active: string; activeAreas: ThemeArea[]; activeAreasOverride: ThemeArea[] | null }> {
+export async function activateTheme(
+  short: string,
+  areasOverride?: ThemeArea[] | null,
+): Promise<{ active: string; activeAreas: ThemeArea[]; activeAreasOverride: ThemeArea[] | null; areaThemes: Record<ThemeArea, string> }> {
   if (short === DEFAULT_THEME_SHORT) {
-    await setSetting('themes', { active: DEFAULT_THEME_SHORT, activeAreasOverride: null });
-    return { active: DEFAULT_THEME_SHORT, activeAreas: ['public', 'auth', 'console', 'admin'], activeAreasOverride: null };
+    await setSetting('themes', { active: DEFAULT_THEME_SHORT, activeAreasOverride: null, areaThemes: {} });
+    return {
+      active: DEFAULT_THEME_SHORT,
+      activeAreas: ['public', 'auth', 'console', 'admin'],
+      activeAreasOverride: null,
+      areaThemes: { public: DEFAULT_THEME_SHORT, auth: DEFAULT_THEME_SHORT, console: DEFAULT_THEME_SHORT, admin: DEFAULT_THEME_SHORT },
+    };
   }
   const installed = await getInstalledThemesMap(true);
   const disk = installed.get(short);
   if (!disk) throw notFound(t('theme.notFound'));
   const normalizedOverride = areasOverride?.length ? [...new Set(areasOverride)] : null;
+  const effectiveAreas = normalizedOverride ?? disk.manifest.areas ?? [...DEFAULT_THEME_AREAS];
   await setSetting('themes', {
     active: disk.short,
     activeAreasOverride: normalizedOverride,
+    areaThemes: {},
   });
+  const areaThemes = Object.fromEntries(
+    THEME_AREAS.map((a) => [a, effectiveAreas.includes(a) ? disk.short : DEFAULT_THEME_SHORT]),
+  ) as Record<ThemeArea, string>;
   return {
     active: disk.short,
-    activeAreas: normalizedOverride ?? disk.manifest.areas ?? [...DEFAULT_THEME_AREAS],
+    activeAreas: effectiveAreas,
     activeAreasOverride: normalizedOverride,
+    areaThemes,
+  };
+}
+
+/** 按页面区域独立指定各区域生效的主题（公开前台 / 登录认证 / 用户控制台 / 管理后台） */
+export async function saveAreaThemes(
+  input: Partial<Record<ThemeArea, string>>,
+): Promise<{ active: string; activeAreas: ThemeArea[]; areaThemes: Record<ThemeArea, string> }> {
+  const [runtime, installed] = await Promise.all([getActiveThemeRuntime(), getInstalledThemesMap(true)]);
+  const nextAreaThemes = { ...runtime.areaThemes };
+  for (const area of THEME_AREAS) {
+    if (!Object.hasOwn(input, area) || !input[area]) continue;
+    const target = input[area]!.trim();
+    if (target === DEFAULT_THEME_SHORT) {
+      nextAreaThemes[area] = DEFAULT_THEME_SHORT;
+      continue;
+    }
+    const disk = installed.get(target);
+    if (!disk) throw notFound(t('theme.notFound'));
+    nextAreaThemes[area] = disk.short;
+  }
+
+  const firstCustom = THEME_AREAS.map((a) => nextAreaThemes[a]).find((s) => s !== DEFAULT_THEME_SHORT) ?? DEFAULT_THEME_SHORT;
+  const allDefault = firstCustom === DEFAULT_THEME_SHORT;
+  await setSetting('themes', {
+    active: firstCustom,
+    activeAreasOverride: null,
+    areaThemes: allDefault ? {} : nextAreaThemes,
+  });
+  const activeAreas = THEME_AREAS.filter((a) => nextAreaThemes[a] === firstCustom);
+  return {
+    active: firstCustom,
+    activeAreas: activeAreas.length ? activeAreas : ['public', 'auth', 'console', 'admin'],
+    areaThemes: nextAreaThemes,
   };
 }
 
 export async function deleteInstalledTheme(short: string): Promise<void> {
   if (short.toLowerCase() === DEFAULT_THEME_SHORT) throw badRequest(t('theme.cannotDeleteDefault'));
-  const [state, installed] = await Promise.all([getSetting('themes', true), getInstalledThemesMap(true)]);
+  const [state, runtime, installed] = await Promise.all([getSetting('themes', true), getActiveThemeRuntime(), getInstalledThemesMap(true)]);
   const disk = installed.get(short);
   if (!disk) throw notFound(t('theme.notFound'));
-  if (state.active === disk.short) throw conflict(t('theme.cannotDeleteActive'));
+  if (state.active === disk.short || Object.values(runtime.areaThemes).includes(disk.short)) {
+    throw conflict(t('theme.cannotDeleteActive'));
+  }
 
   await rm(disk.dir, { recursive: true, force: true });
   invalidateThemeDiskCache();
@@ -665,18 +849,21 @@ export async function saveAdminThemeSettings(short: string, input: Record<string
 export async function saveThemeCustomHtml(patch: {
   customTitle: string;
   customDescription: string;
+  customCss?: string;
   customHead: string;
   customBody: string;
 }) {
   const updated = await setSetting('themes', {
     customTitle: patch.customTitle.trim(),
     customDescription: patch.customDescription.trim(),
+    customCss: patch.customCss ?? '',
     customHead: patch.customHead,
     customBody: patch.customBody,
   });
   return {
     customTitle: updated.customTitle,
     customDescription: updated.customDescription,
+    customCss: updated.customCss ?? '',
     customHead: updated.customHead,
     customBody: updated.customBody,
   };
@@ -702,13 +889,14 @@ function escapeHtml(text: string): string {
 }
 
 /**
- * 渲染主题或内置前端的 index.html 模板（对齐 Komari 服务端替换规则）：
+ * 渲染主题或内置前端的 index.html 模板（对齐 Komari 服务端替换规则，并注入区域与主题上下文）：
+ *  - <html ...> -> 注入 data-pd-area / data-pd-theme 供 CSS 按区域定向美化
  *  - <title>PaleDove</title> -> 自定义标题或站点名称
  *  - <meta name="description" content="PaleDove Cloud Panel" /> -> 自定义站点描述
- *  - </head> -> 自定义头部代码 + </head>
+ *  - </head> -> 自定义 CSS (<style id="pd-custom-css">) + 自定义头部 HTML + </head>
  *  - </body> -> 自定义底部代码 + </body>
  */
-export async function renderEntryHtml(filePath: string): Promise<string> {
+export async function renderEntryHtml(filePath: string, ctx?: { area?: ThemeArea; themeShort?: string }): Promise<string> {
   const [rawHtml, site, themeState] = await Promise.all([
     readFile(filePath, 'utf8'),
     getSettings(),
@@ -716,6 +904,21 @@ export async function renderEntryHtml(filePath: string): Promise<string> {
   ]);
 
   let html = rawHtml;
+  if (ctx?.area || ctx?.themeShort) {
+    const attrs = [
+      ctx.area ? `data-pd-area="${escapeHtml(ctx.area)}"` : '',
+      ctx.themeShort ? `data-pd-theme="${escapeHtml(ctx.themeShort)}"` : '',
+    ].filter(Boolean).join(' ');
+    if (attrs) {
+      html = html.replace(/<html(\b[^>]*)>/i, (_full, existing: string) => {
+        const cleaned = existing
+          .replace(/\s+data-pd-area="[^"]*"/gi, '')
+          .replace(/\s+data-pd-theme="[^"]*"/gi, '');
+        return `<html${cleaned} ${attrs}>`;
+      });
+    }
+  }
+
   const effectiveTitle = themeState.customTitle || site.siteName;
   if (effectiveTitle) {
     const safeTitle = escapeHtml(effectiveTitle);
@@ -730,6 +933,12 @@ export async function renderEntryHtml(filePath: string): Promise<string> {
     } else {
       html = html.replace(/<\/head>/i, () => `<meta name="description" content="${safeDesc}" />\n</head>`);
     }
+  }
+
+  const customCss = (themeState.customCss ?? '').trim();
+  if (customCss) {
+    const safeCss = customCss.replace(/<\/style/gi, '<\\/style');
+    html = html.replace(/<\/head>/i, () => `<style id="pd-custom-css">\n${safeCss}\n</style>\n</head>`);
   }
 
   if (themeState.customHead) {

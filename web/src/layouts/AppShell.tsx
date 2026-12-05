@@ -2,7 +2,7 @@ import { useMutation, useQueryClient } from '@tanstack/react-query';
 import { ChevronDown, ChevronsUpDown, ExternalLink, Languages, LogOut, Moon, PanelLeft, Plus, Search, Settings, Shield, Sun, UserRound, Wallet } from 'lucide-react';
 import { Suspense, useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import { Link, NavLink, Outlet, useLocation, useNavigate } from 'react-router';
-import { LOCALE_NAMES, LOCALES, type Locale, type MeDTO, type PublicConfigDTO } from '../shared/index';
+import { DEFAULT_THEME_SHORT, LOCALE_NAMES, LOCALES, type Locale, type MeDTO, type PublicConfigDTO } from '../shared/index';
 import { hasStoredLocale, useI18n, type MessageKey } from '@/i18n';
 import { api } from '@/lib/api';
 import { cn } from '@/lib/cn';
@@ -13,7 +13,7 @@ import { usePreferenceSync } from '@/lib/preferences';
 import { prefetchAll, prefetchRoute } from '@/lib/routes';
 import { useCurrency, useMe, usePublicConfig } from '@/lib/queries';
 import { resolvedTheme, THEME_EVENT, toggleTheme } from '@/lib/theme';
-import { handoffToThemeIfNeeded } from '@/lib/theme-handoff';
+import { handoffToThemeIfNeeded, isBuiltinBypass } from '@/lib/theme-handoff';
 import { toast } from '@/lib/toast';
 import { ErrorBoundary } from '@/components/ErrorBoundary';
 import { PageTransition } from '@/components/PageTransition';
@@ -91,6 +91,29 @@ export function ThemeMenu({ className }: { className?: string }) {
     <button type="button" aria-label={t('shell.toggleTheme')} title={t('shell.toggleTheme')} className={cn(iconBtn, className)} onClick={() => toggleTheme()}>
       {theme === 'dark' ? <Moon /> : <Sun />}
     </button>
+  );
+}
+
+function BuiltinSafeModeBanner({ cfg }: { cfg?: PublicConfigDTO }) {
+  const { t } = useI18n();
+  const hasCustom = !!cfg && (
+    cfg.theme !== DEFAULT_THEME_SHORT
+    || Object.values(cfg.areaThemes ?? {}).some((s) => s !== DEFAULT_THEME_SHORT)
+  );
+  if (!hasCustom || !isBuiltinBypass()) return null;
+  const exitSafeMode = () => {
+    const url = new URL(window.location.href);
+    url.searchParams.set('__builtin', '0');
+    window.location.assign(url.pathname + url.search + url.hash);
+  };
+  return (
+    <div className="flex h-9 shrink-0 items-center justify-center gap-3 truncate border-b border-info-icon/20 bg-info-soft px-4 text-xs text-info-text">
+      <Shield className="size-3.5 shrink-0" />
+      <span className="truncate">{t('themeAdmin.safeModeBanner')}</span>
+      <button type="button" className="shrink-0 font-semibold underline underline-offset-2" onClick={exitSafeMode}>
+        {t('themeAdmin.exitSafeMode')}
+      </button>
+    </div>
   );
 }
 
@@ -498,6 +521,7 @@ export function AppShell({ nav, area }: { nav: NavGroup[]; area: 'user' | 'admin
             ref={headerRef}
             className={cn('pd-navbar sticky top-0 z-20 shrink-0 border-b bg-bg/95 transition-colors', scrolled ? 'border-line' : 'border-transparent')}
           >
+            <BuiltinSafeModeBanner cfg={cfg} />
             <ImpersonationBanner me={me} />
             <div className="flex h-14 items-center gap-2 px-3 sm:px-4">
               <button className={cn(iconBtn, 'lg:hidden')} onClick={() => setMobileOpen(true)} aria-label={t('shell.openMenu')}>

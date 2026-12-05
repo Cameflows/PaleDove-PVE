@@ -521,7 +521,7 @@ export default function HomePage() {
       </section>
 
       {/* ───────── 热门云服务器 ───────── */}
-      <section id="servers" className="scroll-mt-4 border-b border-line py-20 sm:py-24">
+      <section id="servers" className="pd-home-servers scroll-mt-4 border-b border-line py-20 sm:py-24">
         <Reveal className="mx-auto max-w-7xl px-4 sm:px-6">
           <PopularServers
             rows={rows}
@@ -535,7 +535,7 @@ export default function HomePage() {
 
       {/* ───────── 系统镜像 ───────── */}
       {hasImages && (
-        <section id="images" className="scroll-mt-4 border-b border-line py-20 sm:py-24">
+        <section id="images" className="pd-home-images scroll-mt-4 border-b border-line py-20 sm:py-24">
           <Reveal className="mx-auto max-w-7xl px-4 sm:px-6">
             <ImageCards images={images.data!} plans={plans.data ?? []} shopHref={entryHref} />
           </Reveal>
@@ -543,14 +543,14 @@ export default function HomePage() {
       )}
 
       {/* ───────── 优惠与推广 ───────── */}
-      <section id="perks" className="scroll-mt-4 border-b border-line py-20 sm:py-24">
+      <section id="perks" className="pd-home-perks scroll-mt-4 border-b border-line py-20 sm:py-24">
         <Reveal className="mx-auto max-w-7xl px-4 sm:px-6">
           <Perks plans={hasPlans ? plans.data! : []} featured={cfg?.marketEnabled ? (featured.data?.listing ?? null) : null} affRates={affRates} startHref={entryHref} startLabel={me ? (isAdmin ? consoleLabel : t('lp.ctaServers')) : t('lp.perks.start')} consoleHref={consoleHref ?? '/login'} />
         </Reveal>
       </section>
 
       {/* ───────── 控制台入口 ───────── */}
-      <section className="px-4 py-24 sm:px-6 sm:py-28">
+      <section className="pd-home-cta px-4 py-24 sm:px-6 sm:py-28">
         <Reveal className="mx-auto max-w-3xl text-center">
           <h2 className="text-[30px] leading-tight font-medium tracking-tight text-fg sm:text-[42px]">{t('lp.console.title', { name: siteName })}</h2>
           <p className="mx-auto mt-4 max-w-md text-[15px] leading-relaxed text-fg-3">{t('lp.console.desc')}</p>

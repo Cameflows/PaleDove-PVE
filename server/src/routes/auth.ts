@@ -119,7 +119,7 @@ export default async function authRoutes(app: FastifyInstance) {
         nightMarketEnabled: (await getNightConfig()).enabled, siteName: s.siteName, icon: siteIconUrl(await getSetting('siteIcon')), avatarApiBase: s.avatarApiBase, nodeSwitchFee: s.nodeSwitchFee, allowRegister: s.allowRegister, requireEmailVerification: s.requireEmailVerification,
         allowTickets: s.allowTickets, signupBonus: s.signupBonus, emailDomainMode: s.emailDomainMode, emailDomains: s.emailDomainMode === 'OFF' ? [] : s.emailDomains, mailEnabled: isMailConfigured(await getSetting('mail')),
         currency: s.currency, footer: s.footer, oauth: await activeProviders(), legalRequireAgree: (await getSetting('legal')).requireAgree, affEnabled: s.affEnabled, affRateNew: s.affRateNew, affRateRenew: s.affRateRenew, marketEnabled: s.marketEnabled, marketFeeRate: s.marketFeeRate, marketMinDays: s.marketMinDays,
-        theme: themeInfo.theme, themeAreas: themeInfo.areas, themeRoutes: themeInfo.routes, themeExcludeRoutes: themeInfo.excludeRoutes, themeSettings: themeInfo.settings, theme_settings: themeInfo.theme_settings, customTitle: themeInfo.customTitle, customDescription: themeInfo.customDescription,
+        theme: themeInfo.theme, themeAreas: themeInfo.areas, areaThemes: themeInfo.areaThemes, areaRules: themeInfo.areaRules, themeRoutes: themeInfo.routes, themeExcludeRoutes: themeInfo.excludeRoutes, themeSettings: themeInfo.settings, theme_settings: themeInfo.theme_settings, customTitle: themeInfo.customTitle, customDescription: themeInfo.customDescription,
       };
       return { base, full: await getSetting('maintenance') };
     });

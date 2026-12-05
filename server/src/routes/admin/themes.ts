@@ -21,6 +21,7 @@ import {
   getThemeRawPanelHtml,
   installThemeZip,
   saveAdminThemeSettings,
+  saveAreaThemes,
   saveThemeCustomHtml,
 } from '../../services/themes.ts';
 
@@ -68,11 +69,20 @@ async function readUploadedZipBuffer(req: FastifyRequest): Promise<{ fileName: s
 }
 
 export async function publicThemeRoutes(app: FastifyInstance) {
-  app.get('/api/public/theme', async () => {
-    const info = await getPublicThemeInfo();
+  app.get('/api/public/theme', async (req) => {
+    const q = parse(
+      z.object({
+        short: z.union([z.literal(DEFAULT_THEME_SHORT), z.string().trim().regex(THEME_SHORT_REGEX)]).optional(),
+        area: z.enum(THEME_AREAS).optional(),
+      }),
+      req.query ?? {},
+    );
+    const info = await getPublicThemeInfo(q);
     return {
       theme: info.theme,
       areas: info.areas,
+      areaThemes: info.areaThemes,
+      areaRules: info.areaRules,
       routes: info.routes,
       excludeRoutes: info.excludeRoutes,
       settings: info.settings,
@@ -111,12 +121,35 @@ export default async function adminThemeRoutes(app: FastifyInstance) {
     return result;
   });
 
+  app.put('/api/admin/themes/areas', async (req, reply) => {
+    const admin = requireAdmin(req);
+    const themeRef = z.union([z.literal(DEFAULT_THEME_SHORT), z.string().trim().regex(THEME_SHORT_REGEX)]);
+    const body = parse(
+      z.object({
+        areaThemes: z.object({
+          public: themeRef.optional(),
+          auth: themeRef.optional(),
+          console: themeRef.optional(),
+          admin: themeRef.optional(),
+        }),
+      }),
+      req.body,
+    );
+    const result = await saveAreaThemes(body.areaThemes);
+    if (result.active === DEFAULT_THEME_SHORT && req.cookies[THEME_BUILTIN_COOKIE]) {
+      reply.clearCookie(THEME_BUILTIN_COOKIE, { path: '/', httpOnly: false, sameSite: 'lax', secure: config.cookieSecure });
+    }
+    await logActivity(req, admin.id, 'admin.theme_areas', JSON.stringify(result.areaThemes));
+    return result;
+  });
+
   app.put('/api/admin/themes/custom', async (req) => {
     const admin = requireAdmin(req);
     const body = parse(
       z.object({
         customTitle: z.string().trim().max(120).default(''),
         customDescription: z.string().trim().max(500).default(''),
+        customCss: z.string().max(THEME_CUSTOM_HTML_LIMIT).default(''),
         customHead: z.string().max(THEME_CUSTOM_HTML_LIMIT).default(''),
         customBody: z.string().max(THEME_CUSTOM_HTML_LIMIT).default(''),
       }),
@@ -125,6 +158,7 @@ export default async function adminThemeRoutes(app: FastifyInstance) {
     const saved = await saveThemeCustomHtml(body);
     await logActivity(req, admin.id, 'admin.theme_custom', JSON.stringify({
       customTitle: saved.customTitle,
+      hasCss: saved.customCss.length > 0,
       hasHead: saved.customHead.length > 0,
       hasBody: saved.customBody.length > 0,
     }));

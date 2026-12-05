@@ -71,7 +71,15 @@ export interface ThemeManifest {
   routes?: string[];
   /** 可选：排除不接管的路径（如 ['/console/terminal']），命中时回退到系统内置界面 */
   excludeRoutes?: string[];
+  /** 可选：按页面区域指定独立 HTML 入口（相对于主题根目录，如 { "console": "dist/console.html" }）；缺省均使用 dist/index.html */
+  entries?: Partial<Record<ThemeArea, string>>;
   configuration?: ThemeConfiguration;
+}
+
+export interface ThemeAreaRouteRule {
+  theme: string;
+  routes: string[];
+  excludeRoutes: string[];
 }
 
 /** 持久化在 Setting 表 themes 键下的全局主题状态 */
@@ -79,11 +87,14 @@ export interface ThemeStateSettings {
   active: string;
   /** 管理员对当前启用主题接管区域的覆盖；null 表示遵循主题自身声明 */
   activeAreasOverride: ThemeArea[] | null;
+  /** 按页面区域独立指定的主题（缺省遵循 active 与 activeAreasOverride）；值为 default 表示该区域使用系统内置界面 */
+  areaThemes: Partial<Record<ThemeArea, string>>;
   /** 各主题已保存的 managed 配置原始值（short -> { key: value }） */
   configs: Record<string, Record<string, unknown>>;
-  /** 全局模板替换与头部 / 底部自定义 HTML 注入 */
+  /** 全局模板替换与头部 / 底部自定义 HTML 与样式注入 */
   customTitle: string;
   customDescription: string;
+  customCss: string;
   customHead: string;
   customBody: string;
 }
@@ -92,6 +103,8 @@ export interface ThemeItemDTO {
   short: string;
   builtin: boolean;
   active: boolean;
+  /** 当前实际被该主题接管的区域列表（结合主启用主题与按区域分配结果计算） */
+  assignedAreas: ThemeArea[];
   manifestFile: string | null;
   name: ThemeI18nText;
   description: ThemeI18nText;
@@ -103,6 +116,7 @@ export interface ThemeItemDTO {
   areas: ThemeArea[];
   routes: string[];
   excludeRoutes: string[];
+  entries: Partial<Record<ThemeArea, string>>;
   configuration: ThemeConfiguration | null;
   updatedAt: string | null;
 }
@@ -117,8 +131,11 @@ export interface AdminThemesDTO {
   active: string;
   activeAreas: ThemeArea[];
   activeAreasOverride: ThemeArea[] | null;
+  /** 四大区域当前最终生效的主题标识（公开前台 / 登录认证 / 用户控制台 / 管理后台） */
+  areaThemes: Record<ThemeArea, string>;
   customTitle: string;
   customDescription: string;
+  customCss: string;
   customHead: string;
   customBody: string;
   items: ThemeItemDTO[];
@@ -142,6 +159,8 @@ export interface AdminThemeSettingsDTO {
 export interface PublicThemeDTO {
   theme: string;
   areas: ThemeArea[];
+  areaThemes: Record<ThemeArea, string>;
+  areaRules: Record<ThemeArea, ThemeAreaRouteRule>;
   routes: string[];
   excludeRoutes: string[];
   settings: Record<string, unknown>;
@@ -317,4 +336,34 @@ export function themeCoversPath(
   if (excludeRoutes?.some((pattern) => matchesRoutePattern(pathname, pattern))) return false;
   if (routes && routes.length > 0) return routes.some((pattern) => matchesRoutePattern(pathname, pattern));
   return areas.includes(classifyThemeArea(pathname));
+}
+
+/** 按路径解析当前应当负责渲染该页面的主题标识（返回 default 表示由内置前端渲染） */
+export function resolveThemeForPath(
+  pathname: string,
+  areaRules?: Partial<Record<ThemeArea, ThemeAreaRouteRule>>,
+  fallback?: { theme: string; areas: readonly ThemeArea[]; routes?: readonly string[]; excludeRoutes?: readonly string[] },
+): string {
+  if (
+    pathname === '/api'
+    || pathname.startsWith('/api/')
+    || pathname === '/themes'
+    || pathname.startsWith('/themes/')
+    || pathname === '/__builtin'
+    || pathname.startsWith('/__builtin/')
+  ) {
+    return DEFAULT_THEME_SHORT;
+  }
+  const area = classifyThemeArea(pathname);
+  const rule = areaRules?.[area];
+  if (rule) {
+    if (!rule.theme || rule.theme === DEFAULT_THEME_SHORT) return DEFAULT_THEME_SHORT;
+    if (rule.excludeRoutes?.some((pattern) => matchesRoutePattern(pathname, pattern))) return DEFAULT_THEME_SHORT;
+    if (rule.routes && rule.routes.length > 0) {
+      return rule.routes.some((pattern) => matchesRoutePattern(pathname, pattern)) ? rule.theme : DEFAULT_THEME_SHORT;
+    }
+    return rule.theme;
+  }
+  if (!fallback || !fallback.theme || fallback.theme === DEFAULT_THEME_SHORT) return DEFAULT_THEME_SHORT;
+  return themeCoversPath(pathname, fallback.areas, fallback.routes, fallback.excludeRoutes) ? fallback.theme : DEFAULT_THEME_SHORT;
 }

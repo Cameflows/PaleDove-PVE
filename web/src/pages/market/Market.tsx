@@ -88,7 +88,7 @@ export default function Market() {
       <PageHeader title={t('market.title')} description={t('market.subtitle')} />
 
       <div className="space-y-4">
-        <Card className="rounded-md">
+        <Card className="pd-market-filters rounded-md">
           <Toolbar
             className="border-b-0"
             right={
@@ -149,7 +149,7 @@ export default function Market() {
           </Card>
         ) : (
           <div className="space-y-4">
-            <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4">
+            <div className="pd-market-grid grid gap-4 sm:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4">
               {items.map((l) => (
                 <MarketCard key={l.id} listing={l} onBuy={setBuying} onHistory={setHistory} onPing={setPinging} />
               ))}

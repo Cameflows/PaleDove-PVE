@@ -8,6 +8,7 @@ import type { FastifyInstance } from 'fastify';
 import {
   classifyThemeArea,
   normalizeThemeRedirectPath,
+  resolveThemeForPath,
   resolveThemeText,
   themeCoversPath,
 } from '../src/shared/index.ts';
@@ -104,6 +105,20 @@ describe('theme shared helpers', () => {
     expect(themeCoversPath('/admin/themes', ['public', 'auth', 'console'])).toBe(false);
     expect(themeCoversPath('/admin/themes', ['public', 'auth', 'console', 'admin'])).toBe(true);
     expect(themeCoversPath('/console/terminal', ['public', 'auth', 'console'], undefined, ['/console/terminal'])).toBe(false);
+
+    const rules = {
+      public: { theme: 'Storefront', routes: [], excludeRoutes: [] },
+      auth: { theme: 'default', routes: [], excludeRoutes: [] },
+      console: { theme: 'ConsolePro', routes: [], excludeRoutes: ['/console/terminal'] },
+      admin: { theme: 'AdminPro', routes: [], excludeRoutes: [] },
+    };
+    expect(resolveThemeForPath('/', rules)).toBe('Storefront');
+    expect(resolveThemeForPath('/market', rules)).toBe('Storefront');
+    expect(resolveThemeForPath('/login', rules)).toBe('default');
+    expect(resolveThemeForPath('/console/dashboard', rules)).toBe('ConsolePro');
+    expect(resolveThemeForPath('/console/terminal', rules)).toBe('default');
+    expect(resolveThemeForPath('/admin/themes', rules)).toBe('AdminPro');
+    expect(resolveThemeForPath('/api/public/market', rules)).toBe('default');
   });
 });
 
@@ -262,7 +277,7 @@ describe('theme management, ZIP installation, managed settings and area routing'
     expect(uploaded.statusCode, uploaded.body).toBe(200);
     const dto = uploaded.json();
     expect(dto.short).toBe('AuroraStarter');
-    expect(dto.areas).toEqual(['public', 'auth']);
+    expect(dto.areas).toEqual(['public', 'auth', 'console', 'admin']);
     expect(dto.previewUrl).toContain('/themes/AuroraStarter/preview.svg');
 
     // 预览图未启用时也可访问，方便后台列表展示
@@ -270,27 +285,21 @@ describe('theme management, ZIP installation, managed settings and area routing'
     expect(previewRes.statusCode).toBe(200);
     expect(previewRes.headers['content-type']).toContain('image/svg+xml');
 
-    // 启用后公开首页与登录注册页返回自定义主题，而 /console 与 /admin 仍保留系统内置界面
+    // 默认按清单声明接管公开前台（含主页、交易市场）、认证页、用户控制台与管理后台
     expect((await request('PUT', '/api/admin/themes/active', { short: 'AuroraStarter' })).statusCode).toBe(200);
-    const homeRes = await request('GET', '/', undefined, '');
-    expect(homeRes.statusCode).toBe(200);
-    expect(homeRes.body).toContain('aurora-app');
+    for (const path of ['/', '/market', '/login', '/register', '/console/dashboard', '/admin/themes']) {
+      const res = await request('GET', path, undefined, '');
+      expect(res.statusCode, path).toBe(200);
+      expect(res.body, path).toContain('aurora-app');
+    }
 
-    const loginRes = await request('GET', '/login', undefined, '');
-    expect(loginRes.statusCode).toBe(200);
-    expect(loginRes.body).toContain('aurora-app');
-
-    const registerRes = await request('GET', '/register', undefined, '');
-    expect(registerRes.statusCode).toBe(200);
-    expect(registerRes.body).toContain('aurora-app');
-
-    const consoleRes = await request('GET', '/console/dashboard', undefined, '');
-    expect(consoleRes.statusCode).toBe(200);
-    expect(consoleRes.body).toContain('BUILTIN_APP');
-
-    const adminRes = await request('GET', '/admin/themes', undefined, '');
-    expect(adminRes.statusCode).toBe(200);
-    expect(adminRes.body).toContain('BUILTIN_APP');
+    // 通过 areasOverride 仅接管公开前台与认证页时，/console 与 /admin 仍保留系统内置界面
+    expect((await request('PUT', '/api/admin/themes/active', { short: 'AuroraStarter', areasOverride: ['public', 'auth'] })).statusCode).toBe(200);
+    expect((await request('GET', '/', undefined, '')).body).toContain('aurora-app');
+    expect((await request('GET', '/market', undefined, '')).body).toContain('aurora-app');
+    expect((await request('GET', '/login', undefined, '')).body).toContain('aurora-app');
+    expect((await request('GET', '/console/dashboard', undefined, '')).body).toContain('BUILTIN_APP');
+    expect((await request('GET', '/admin/themes', undefined, '')).body).toContain('BUILTIN_APP');
   });
 
   it('supports theme.json, unwraps a single root folder, merges managed defaults, filters disabled plans and preserves config on upgrade', async () => {
@@ -451,5 +460,124 @@ describe('theme management, ZIP installation, managed settings and area routing'
     expect((await request('PUT', '/api/admin/themes/active', { short: 'default' })).statusCode).toBe(200);
     expect((await request('DELETE', '/api/admin/themes/FullPanel')).statusCode).toBe(200);
     expect((await request('GET', '/themes/FullPanel/dist/logo.png', undefined, '')).statusCode).toBe(404);
+  });
+
+  it('supports per-area theme assignment, multi-entry HTML per area, area-scoped public theme settings and customCss injection', async () => {
+    const storeZip = createZipBuffer([
+      {
+        path: 'paledove-theme.json',
+        data: JSON.stringify({
+          name: 'Storefront Theme',
+          short: 'StoreTheme',
+          version: '1.0.0',
+          areas: ['public'],
+          configuration: {
+            type: 'managed',
+            data: [{ key: 'heroStyle', name: 'Hero Style', type: 'select', options: 'centered,split', default: 'split' }],
+          },
+        }),
+      },
+      { path: 'dist/index.html', data: '<!doctype html><html><head><title>PaleDove</title></head><body>STORE_THEME_HTML</body></html>' },
+    ]);
+
+    const consoleAdminZip = createZipBuffer([
+      {
+        path: 'paledove-theme.json',
+        data: JSON.stringify({
+          name: 'Console & Admin Theme',
+          short: 'PanelTheme',
+          version: '1.0.0',
+          areas: ['console', 'admin'],
+          entries: {
+            console: 'dist/console.html',
+            admin: 'dist/admin.html',
+          },
+          configuration: {
+            type: 'managed',
+            data: [{ key: 'adminTag', name: 'Admin Tag', type: 'string', default: 'OPS' }],
+          },
+        }),
+      },
+      { path: 'dist/index.html', data: '<!doctype html><html><head><title>PaleDove</title></head><body>PANEL_DEFAULT_HTML</body></html>' },
+      { path: 'dist/console.html', data: '<!doctype html><html><head><title>PaleDove</title></head><body>CUSTOM_CONSOLE_ENTRY</body></html>' },
+      { path: 'dist/admin.html', data: '<!doctype html><html><head><title>PaleDove</title></head><body>CUSTOM_ADMIN_ENTRY</body></html>' },
+    ]);
+
+    expect((await uploadZip(storeZip)).statusCode).toBe(200);
+    expect((await uploadZip(consoleAdminZip)).statusCode).toBe(200);
+
+    // 按区域独立分配：public -> StoreTheme，auth -> default，console/admin -> PanelTheme
+    const assignRes = await request('PUT', '/api/admin/themes/areas', {
+      areaThemes: { public: 'StoreTheme', auth: 'default', console: 'PanelTheme', admin: 'PanelTheme' },
+    });
+    expect(assignRes.statusCode, assignRes.body).toBe(200);
+    expect(assignRes.json().areaThemes).toEqual({
+      public: 'StoreTheme',
+      auth: 'default',
+      console: 'PanelTheme',
+      admin: 'PanelTheme',
+    });
+
+    // 保存全局 customCss 并验证防标签逃逸
+    expect(
+      (
+        await request('PUT', '/api/admin/themes/custom', {
+          customTitle: '',
+          customDescription: '',
+          customCss: ':root[data-pd-area="public"] .pd-home-hero { padding: 12px; } /* </style> */',
+          customHead: '',
+          customBody: '',
+        })
+      ).statusCode,
+    ).toBe(200);
+
+    // 分别验证四大区域路由与多入口 HTML 分发 + data-pd-area / data-pd-theme / customCss 注入
+    const homeRes = await request('GET', '/', undefined, '');
+    expect(homeRes.body).toContain('STORE_THEME_HTML');
+    expect(homeRes.body).toContain('data-pd-area="public"');
+    expect(homeRes.body).toContain('data-pd-theme="StoreTheme"');
+    expect(homeRes.body).toContain('<style id="pd-custom-css">');
+    expect(homeRes.body).toContain('<\\/style>');
+
+    const marketRes = await request('GET', '/market', undefined, '');
+    expect(marketRes.body).toContain('STORE_THEME_HTML');
+    expect(marketRes.body).toContain('data-pd-area="public"');
+
+    const loginRes = await request('GET', '/login', undefined, '');
+    expect(loginRes.body).toContain('BUILTIN_APP');
+    expect(loginRes.body).toContain('data-pd-area="auth"');
+    expect(loginRes.body).toContain('data-pd-theme="default"');
+
+    const consoleRes = await request('GET', '/console/dashboard', undefined, '');
+    expect(consoleRes.body).toContain('CUSTOM_CONSOLE_ENTRY');
+    expect(consoleRes.body).toContain('data-pd-area="console"');
+    expect(consoleRes.body).toContain('data-pd-theme="PanelTheme"');
+
+    const adminRes = await request('GET', '/admin/themes', undefined, '');
+    expect(adminRes.body).toContain('CUSTOM_ADMIN_ENTRY');
+    expect(adminRes.body).toContain('data-pd-area="admin"');
+    expect(adminRes.body).toContain('data-pd-theme="PanelTheme"');
+
+    // /api/public/theme 支持按 short 或 area 分别获取对应主题配置
+    const pubStore = (await request('GET', '/api/public/theme?short=StoreTheme', undefined, '')).json();
+    expect(pubStore.settings).toEqual({ heroStyle: 'split' });
+    const pubConsole = (await request('GET', '/api/public/theme?area=console', undefined, '')).json();
+    expect(pubConsole.theme).toBe('PanelTheme');
+    expect(pubConsole.settings).toEqual({ adminTag: 'OPS' });
+
+    // 被任意区域引用的主题都不能卸载
+    expect((await request('DELETE', '/api/admin/themes/StoreTheme')).statusCode).toBe(409);
+    expect((await request('DELETE', '/api/admin/themes/PanelTheme')).statusCode).toBe(409);
+
+    // 全部切回 default 后可正常卸载
+    expect(
+      (
+        await request('PUT', '/api/admin/themes/areas', {
+          areaThemes: { public: 'default', auth: 'default', console: 'default', admin: 'default' },
+        })
+      ).statusCode,
+    ).toBe(200);
+    expect((await request('DELETE', '/api/admin/themes/StoreTheme')).statusCode).toBe(200);
+    expect((await request('DELETE', '/api/admin/themes/PanelTheme')).statusCode).toBe(200);
   });
 });

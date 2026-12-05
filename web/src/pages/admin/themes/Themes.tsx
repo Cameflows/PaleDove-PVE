@@ -127,18 +127,20 @@ export default function AdminThemes() {
       <div key={tab} className="panel-enter">
         {tab === 'list' ? (
           <div className="space-y-4">
-            {data.active !== DEFAULT_THEME_SHORT && data.activeAreas.includes('admin') && (
+            {data.areaThemes.admin !== DEFAULT_THEME_SHORT && (
               <Alert tone="warning" title={t('themeAdmin.adminAreaNoticeTitle')}>
                 {t('themeAdmin.adminAreaNoticeDesc')}
               </Alert>
             )}
+
+            {data.items.length > 1 && <AreaAssignmentCard data={data} />}
 
             <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 2xl:grid-cols-5">
               {data.items.map((item) => (
                 <ThemeCard
                   key={item.short}
                   item={item}
-                  effectiveAreas={item.active ? data.activeAreas : item.areas}
+                  effectiveAreas={item.assignedAreas.length ? item.assignedAreas : item.areas}
                   hasOverride={item.active && !!data.activeAreasOverride}
                   switching={switchDefault.isPending}
                   deleting={uninstall.isPending && uninstall.variables === item.short}
@@ -555,26 +557,90 @@ function ActivateThemeModal({
   );
 }
 
+function AreaAssignmentCard({ data }: { data: AdminThemesDTO }) {
+  const { t, locale } = useI18n();
+  const qc = useQueryClient();
+  const [draft, setDraft] = useState<Record<ThemeArea, string>>(data.areaThemes);
+
+  useEffect(() => {
+    setDraft(data.areaThemes);
+  }, [data.areaThemes]);
+
+  const dirty = THEME_AREAS.some((area) => draft[area] !== data.areaThemes[area]);
+
+  const save = useMutation({
+    mutationFn: () => api.put('/admin/themes/areas', { areaThemes: draft }),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: ['admin-themes'] });
+      void qc.invalidateQueries({ queryKey: ['public-config'] });
+      toast.success(t('themeAdmin.areaAssignSaved'));
+    },
+    onError: (err) => toast.fromError(err),
+  });
+
+  const themeOptions = data.items.map((it) => ({
+    value: it.short,
+    label: resolveThemeText(it.name, locale) || it.short,
+    description: it.builtin ? t('themeAdmin.builtinBadge') : it.short,
+  }));
+
+  return (
+    <Card>
+      <CardHeader
+        title={t('themeAdmin.areaAssignTitle')}
+        description={t('themeAdmin.areaAssignDesc')}
+        actions={
+          <Button size="sm" variant="primary" disabled={!dirty} loading={save.isPending} onClick={() => save.mutate()}>
+            {t('common.save')}
+          </Button>
+        }
+      />
+      <CardBody className="space-y-3">
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-4">
+          {THEME_AREAS.map((area) => (
+            <FormField key={area} label={t(`themeAdmin.area.${area}`)} description={t(`themeAdmin.areaDesc.${area}`)}>
+              <Select<string>
+                value={draft[area]}
+                onChange={(val) => setDraft((prev) => ({ ...prev, [area]: val }))}
+                options={themeOptions}
+                aria-label={t(`themeAdmin.area.${area}`)}
+              />
+            </FormField>
+          ))}
+        </div>
+        {draft.admin !== DEFAULT_THEME_SHORT && dirty && (
+          <Alert tone="warning" title={t('themeAdmin.adminAreaNoticeTitle')}>
+            {t('themeAdmin.adminAreaNoticeDesc')}
+          </Alert>
+        )}
+      </CardBody>
+    </Card>
+  );
+}
+
 function CustomHtmlCard({ data }: { data: AdminThemesDTO }) {
   const { t } = useI18n();
   const qc = useQueryClient();
   const [customTitle, setCustomTitle] = useState(data.customTitle);
   const [customDescription, setCustomDescription] = useState(data.customDescription);
+  const [customCss, setCustomCss] = useState(data.customCss);
   const [customHead, setCustomHead] = useState(data.customHead);
   const [customBody, setCustomBody] = useState(data.customBody);
 
   useEffect(() => {
     setCustomTitle(data.customTitle);
     setCustomDescription(data.customDescription);
+    setCustomCss(data.customCss);
     setCustomHead(data.customHead);
     setCustomBody(data.customBody);
-  }, [data.customTitle, data.customDescription, data.customHead, data.customBody]);
+  }, [data.customTitle, data.customDescription, data.customCss, data.customHead, data.customBody]);
 
   const save = useMutation({
     mutationFn: () =>
       api.put('/admin/themes/custom', {
         customTitle,
         customDescription,
+        customCss,
         customHead,
         customBody,
       }),
@@ -617,13 +683,23 @@ function CustomHtmlCard({ data }: { data: AdminThemesDTO }) {
           />
         </FormRow>
 
+        <FormRow label={t('themeAdmin.customCss')} hint={t('themeAdmin.customCssHint')}>
+          <Textarea
+            rows={6}
+            className="max-w-2xl font-mono text-xs"
+            value={customCss}
+            onChange={(e) => setCustomCss(e.target.value)}
+            placeholder={':root[data-pd-area="public"] .pd-home-hero {\n  /* 主页自定义样式 */\n}\n:root[data-pd-area="console"] .pd-sidebar {\n  /* 用户控制台自定义样式 */\n}'}
+          />
+        </FormRow>
+
         <FormRow label={t('themeAdmin.customHead')} hint={t('themeAdmin.customHeadHint')}>
           <Textarea
             rows={5}
             className="max-w-2xl font-mono text-xs"
             value={customHead}
             onChange={(e) => setCustomHead(e.target.value)}
-            placeholder={'<style>\n  /* .pd-navbar { ... } */\n</style>'}
+            placeholder={'<link rel="stylesheet" href="https://fonts.googleapis.com/..." />'}
           />
         </FormRow>
 

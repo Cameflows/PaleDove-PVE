@@ -12,7 +12,7 @@ import { IncusError } from './incus/types.ts';
 import { AppError } from './lib/errors.ts';
 import { CompactLogController, createLoggerOptions, registerRequestLogging } from './lib/logger.ts';
 import { isMessageKey, runWithLocale, t } from './i18n/index.ts';
-import { DEFAULT_LOCALE, normalizeLocale, THEME_BUILTIN_COOKIE, themeCoversPath } from './shared/index.ts';
+import { classifyThemeArea, DEFAULT_LOCALE, DEFAULT_THEME_SHORT, normalizeLocale, resolveThemeForPath, THEME_BUILTIN_COOKIE } from './shared/index.ts';
 import { Prisma } from './lib/prisma.ts';
 import { redis } from './lib/redis.ts';
 import sessionPlugin from './plugins/session.ts';
@@ -33,7 +33,7 @@ import adminSiteRoutes from './routes/admin/sites.ts';
 import adminSystemRoutes from './routes/admin/system.ts';
 import adminThemeRoutes, { publicThemeRoutes } from './routes/admin/themes.ts';
 import adminUserRoutes from './routes/admin/users.ts';
-import { getActiveThemeRuntime, renderEntryHtml, resolveSafeStaticFile, resolveThemeStaticRoot } from './services/themes.ts';
+import { getActiveThemeRuntime, renderEntryHtml, resolveSafeStaticFile, resolveThemeAreaEntryPath, resolveThemeStaticRoot } from './services/themes.ts';
 import agentRoutes from './routes/agent.ts';
 import authRoutes from './routes/auth.ts';
 import instanceRoutes, { instanceDetailRoutes } from './routes/instances.ts';
@@ -229,27 +229,52 @@ export async function buildApp(): Promise<FastifyInstance> {
     }
 
     const runtime = await getActiveThemeRuntime();
-    const themeDist = !builtinBypass && runtime.disk ? resolve(runtime.disk.dir, 'dist') : null;
     const builtinReady = hasWebDist();
+    const area = classifyThemeArea(pathname);
+
+    // 收集当前启用的全部自定义主题静态目录（支持按区域绑定不同主题）
+    const activeThemeDists: string[] = [];
+    const seenDist = new Set<string>();
+    const pushThemeDist = (short: string) => {
+      if (short === DEFAULT_THEME_SHORT) return;
+      const disk = runtime.installed.get(short);
+      if (!disk) return;
+      const distDir = resolve(disk.dir, 'dist');
+      if (seenDist.has(distDir)) return;
+      seenDist.add(distDir);
+      activeThemeDists.push(distDir);
+    };
+    if (!builtinBypass) {
+      pushThemeDist(runtime.short);
+      for (const s of Object.values(runtime.areaThemes)) pushThemeDist(s);
+    }
 
     // 带扩展名的请求按静态资源解析（排除直接访问 /index.html，确保模板替换生效）
     if (/\.[a-z0-9]+$/i.test(pathname) && pathname.toLowerCase() !== '/index.html') {
       const roots: string[] = [];
-      let preferBuiltin = false;
-      if (themeDist && builtinReady && req.headers.referer) {
+      const addRoot = (dir: string | null | undefined) => {
+        if (dir && !roots.includes(dir)) roots.push(dir);
+      };
+      if (!builtinBypass && req.headers.referer) {
         try {
           const refPath = new URL(req.headers.referer).pathname;
-          preferBuiltin = !themeCoversPath(refPath, runtime.areas, runtime.routes, runtime.excludeRoutes);
+          const refShort = resolveThemeForPath(refPath, runtime.areaRules);
+          if (refShort !== DEFAULT_THEME_SHORT) {
+            const refDisk = runtime.installed.get(refShort);
+            if (refDisk) addRoot(resolve(refDisk.dir, 'dist'));
+            for (const d of activeThemeDists) addRoot(d);
+            if (builtinReady && webDist) addRoot(webDist);
+          } else {
+            if (builtinReady && webDist) addRoot(webDist);
+            for (const d of activeThemeDists) addRoot(d);
+          }
         } catch {
-          preferBuiltin = false;
+          for (const d of activeThemeDists) addRoot(d);
+          if (builtinReady && webDist) addRoot(webDist);
         }
-      }
-      if (preferBuiltin) {
-        if (builtinReady && webDist) roots.push(webDist);
-        if (themeDist) roots.push(themeDist);
       } else {
-        if (themeDist) roots.push(themeDist);
-        if (builtinReady && webDist) roots.push(webDist);
+        for (const d of activeThemeDists) addRoot(d);
+        if (builtinReady && webDist) addRoot(webDist);
       }
       for (const rootDir of roots) {
         const hit = await resolveSafeStaticFile(rootDir, pathname);
@@ -263,14 +288,16 @@ export async function buildApp(): Promise<FastifyInstance> {
       return reply.status(404).type('text/plain').send('Not Found');
     }
 
-    // 页面导航路由：按主题接管范围决定返回主题 dist/index.html 还是系统内置 index.html
-    const useCustomTheme = !!themeDist && themeCoversPath(pathname, runtime.areas, runtime.routes, runtime.excludeRoutes);
-    if (useCustomTheme && themeDist) {
-      const html = await renderEntryHtml(resolve(themeDist, 'index.html'));
+    // 页面导航路由：按路径所属区域与按区域分配规则决定返回对应主题入口 HTML 还是系统内置 index.html
+    const targetShort = !builtinBypass ? resolveThemeForPath(pathname, runtime.areaRules) : DEFAULT_THEME_SHORT;
+    const targetDisk = targetShort !== DEFAULT_THEME_SHORT ? runtime.installed.get(targetShort) ?? null : null;
+    if (targetDisk) {
+      const entryPath = resolveThemeAreaEntryPath(targetDisk, area);
+      const html = await renderEntryHtml(entryPath, { area, themeShort: targetDisk.short });
       return reply.header('cache-control', 'no-cache').type('text/html; charset=utf-8').send(html);
     }
     if (builtinReady && webDist) {
-      const html = await renderEntryHtml(resolve(webDist, 'index.html'));
+      const html = await renderEntryHtml(resolve(webDist, 'index.html'), { area, themeShort: DEFAULT_THEME_SHORT });
       return reply.header('cache-control', 'no-cache').type('text/html; charset=utf-8').send(html);
     }
     return reply.status(404).send({ error: 'NOT_FOUND', message: t('err.routeNotFound') });

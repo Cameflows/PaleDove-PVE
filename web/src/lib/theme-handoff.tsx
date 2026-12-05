@@ -1,6 +1,6 @@
 import { useLayoutEffect } from 'react';
 import { Navigate } from 'react-router';
-import { DEFAULT_THEME_SHORT, themeCoversPath, type PublicConfigDTO } from '../shared/index';
+import { DEFAULT_THEME_SHORT, resolveThemeForPath, type PublicConfigDTO } from '../shared/index';
 import { FullPageLoading } from '@/components/ui/misc';
 import { queryClient, usePublicConfig } from './queries';
 
@@ -44,19 +44,30 @@ export function clearThemeHandoffKey() {
   }
 }
 
-/** 判断某个站内目标（支持带 query/hash）是否应由当前启用的自定义主题接管渲染 */
-export function shouldThemeHandleTarget(target: string, site?: PublicConfigDTO | null): boolean {
+/** 解析某个站内目标应由哪个主题接管（返回 null 表示由系统内置前端处理） */
+export function resolveTargetTheme(target: string, site?: PublicConfigDTO | null): string | null {
   const cfg = site ?? queryClient.getQueryData<PublicConfigDTO>(['public-config']);
-  if (!cfg || cfg.theme === DEFAULT_THEME_SHORT) return false;
+  if (!cfg) return null;
   let url: URL;
   try {
     url = new URL(target, window.location.origin);
   } catch {
-    return false;
+    return null;
   }
-  if (url.origin !== window.location.origin) return false;
-  if (isBuiltinBypass(url.search)) return false;
-  return themeCoversPath(url.pathname, cfg.themeAreas, cfg.themeRoutes, cfg.themeExcludeRoutes);
+  if (url.origin !== window.location.origin) return null;
+  if (isBuiltinBypass(url.search)) return null;
+  const resolved = resolveThemeForPath(url.pathname, cfg.areaRules, {
+    theme: cfg.theme,
+    areas: cfg.themeAreas,
+    routes: cfg.themeRoutes,
+    excludeRoutes: cfg.themeExcludeRoutes,
+  });
+  return resolved === DEFAULT_THEME_SHORT ? null : resolved;
+}
+
+/** 判断某个站内目标（支持带 query/hash）是否应由当前启用的自定义主题接管渲染 */
+export function shouldThemeHandleTarget(target: string, site?: PublicConfigDTO | null): boolean {
+  return resolveTargetTheme(target, site) !== null;
 }
 
 /**
@@ -68,10 +79,11 @@ export function handoffToThemeIfNeeded(
   options?: { replace?: boolean; site?: PublicConfigDTO | null },
 ): boolean {
   const cfg = options?.site ?? queryClient.getQueryData<PublicConfigDTO>(['public-config']);
-  if (!cfg || !shouldThemeHandleTarget(target, cfg)) return false;
+  const targetTheme = resolveTargetTheme(target, cfg);
+  if (!targetTheme) return false;
   try {
     const url = new URL(target, window.location.origin);
-    writeThemeHandoffKey(themeHandoffKey(cfg.theme, url.pathname));
+    writeThemeHandoffKey(themeHandoffKey(targetTheme, url.pathname));
   } catch {
     /* ignore */
   }

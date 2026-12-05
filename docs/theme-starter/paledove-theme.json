@@ -1,29 +1,29 @@
 {
   "name": {
-    "zh-CN": "Aurora 极光商城示例主题",
-    "en": "Aurora Storefront Starter"
+    "zh-CN": "Aurora 全栈云面板示例主题",
+    "en": "Aurora Full-Stack Starter Theme"
   },
   "short": "AuroraStarter",
   "description": {
-    "zh-CN": "官方示例主题脚手架：含自定义首页商城、登录注册与找回密码页、动态配置表单、多语言及明暗切换。",
-    "en": "Official starter theme featuring custom storefront, sign-in/sign-up pages, managed settings, dark mode, and i18n."
+    "zh-CN": "官方全区域示例主题：支持自定义主页样式与 UI、交易市场浏览与拨测详情、登录注册、用户控制台与管理员后台。",
+    "en": "Official full-stack starter theme covering customizable storefront UI, marketplace & ping snapshots, auth pages, user console, and admin panel."
   },
-  "version": "1.1.0",
+  "version": "2.0.0",
   "author": "PaleDove Community",
-  "url": "https://github.com/paledove",
+  "url": "https://github.com/xingkongliec/PaleDove",
   "preview": "preview.svg",
-  "areas": ["public", "auth"],
+  "areas": ["public", "auth", "console", "admin"],
   "configuration": {
     "type": "managed",
     "name": {
-      "zh-CN": "极光主题设置",
-      "en": "Aurora Settings"
+      "zh-CN": "Aurora 主题配置",
+      "en": "Aurora Theme Settings"
     },
     "icon": "/themes/AuroraStarter/preview.svg",
     "data": [
       {
         "type": "title",
-        "name": { "zh-CN": "首屏与认证页", "en": "Hero & Auth Pages" }
+        "name": { "zh-CN": "主页视觉与 UI 样式", "en": "Homepage Visuals & UI Style" }
       },
       {
         "key": "heroHeadline",
@@ -31,47 +31,82 @@
         "type": "string",
         "default": "弹性、纯净的全球云计算节点",
         "required": true,
-        "help": { "zh-CN": "展示在首页首屏中央的主标题文案", "en": "Main headline displayed on the landing hero" }
+        "help": { "zh-CN": "展示在主页首屏的主标题文案", "en": "Main headline displayed on the homepage hero" }
       },
       {
         "key": "heroSubtitle",
         "name": { "zh-CN": "首屏副标题", "en": "Hero Subtitle" },
         "type": "string",
-        "default": "基于 Incus 虚拟化架构，秒级交付 LXC 容器与独立 IPv4 KVM 云服务器。"
+        "default": "基于 Incus 虚拟化架构，秒级交付 LXC 容器与独立 IPv4 KVM 云服务器，内置二手交易市场与实时网络拨测。"
       },
       {
-        "key": "authHeadline",
-        "name": { "zh-CN": "登录注册欢迎语", "en": "Auth Welcome Headline" },
-        "type": "string",
-        "default": "登录或创建您的云端账户",
-        "help": { "zh-CN": "展示在自定义登录与注册卡片副标题位置", "en": "Subtitle displayed on custom sign-in and sign-up pages" }
+        "key": "heroStyle",
+        "name": { "zh-CN": "首屏排版风格", "en": "Hero Layout Style" },
+        "type": "select",
+        "options": "centered,split,minimal",
+        "default": "split",
+        "help": { "zh-CN": "centered 居中大标题 / split 左文右卡片 / minimal 极简紧凑", "en": "centered, split (hero + live preview card), or minimal" }
+      },
+      {
+        "key": "surfaceStyle",
+        "name": { "zh-CN": "卡片质感风格", "en": "Surface Style" },
+        "type": "select",
+        "options": "glass,solid,bordered",
+        "default": "glass",
+        "help": { "zh-CN": "控制主页、交易市场与控制台卡片的层次质感", "en": "Card surface treatment across storefront, marketplace, and console" }
+      },
+      {
+        "key": "cardRadius",
+        "name": { "zh-CN": "圆角风格", "en": "Corner Radius" },
+        "type": "select",
+        "options": "sharp,rounded,pill",
+        "default": "rounded"
       },
       {
         "key": "accentColor",
-        "name": { "zh-CN": "品牌强调色", "en": "Accent Color" },
+        "name": { "zh-CN": "品牌强调色", "en": "Brand Accent Color" },
         "type": "color",
         "default": "#2563eb"
       },
       {
         "key": "cardColumns",
-        "name": { "zh-CN": "套餐卡片列数", "en": "Plan Card Columns" },
+        "name": { "zh-CN": "套餐与市场卡片列数", "en": "Grid Columns" },
         "type": "select",
         "options": "2,3,4",
         "default": "3"
+      },
+      {
+        "key": "customCss",
+        "name": { "zh-CN": "主题内自定义 CSS", "en": "Theme Custom CSS" },
+        "type": "richtext",
+        "default": "",
+        "help": { "zh-CN": "直接追加到本主题页面的额外 CSS 样式规则（无需写 <style> 标签）", "en": "Extra CSS rules appended directly by this theme (no <style> tag needed)" }
+      },
+      {
+        "type": "title",
+        "name": { "zh-CN": "主页模块与商品目录", "en": "Homepage Sections & Catalog" }
+      },
+      {
+        "type": "textbox",
+        "name": "<strong>说明：</strong>可自由开关主页的交易市场推荐、系统镜像区块与售罄套餐；下方精选产品/套餐留空时默认展示全部在售项目。"
+      },
+      {
+        "key": "showMarketSection",
+        "name": { "zh-CN": "主页展示交易市场精选", "en": "Show Marketplace Section on Home" },
+        "type": "switch",
+        "default": true
+      },
+      {
+        "key": "showImagesSection",
+        "name": { "zh-CN": "主页展示系统镜像", "en": "Show OS Images on Home" },
+        "type": "switch",
+        "default": true
       },
       {
         "key": "showSoldOut",
         "name": { "zh-CN": "显示已售罄套餐", "en": "Show Sold-Out Plans" },
         "type": "switch",
         "default": true
-      },
-      {
-        "type": "title",
-        "name": { "zh-CN": "目录筛选与横幅", "en": "Catalog & Banner" }
-      },
-      {
-        "type": "textbox",
-        "name": "<strong>说明：</strong>留空时默认展示全部在售产品与套餐；勾选指定项后首页「精选推荐」仅展示所选项目。"
       },
       {
         "key": "featuredProducts",
@@ -81,15 +116,37 @@
       },
       {
         "key": "featuredPlans",
-        "name": { "zh-CN": "首页精选套餐", "en": "Featured Plans" },
+        "name": { "zh-CN": "主页精选套餐", "en": "Featured Plans" },
         "type": "plans",
         "default": "[]"
       },
       {
         "key": "bannerText",
-        "name": { "zh-CN": "顶部通知文案", "en": "Top Notice Text" },
+        "name": { "zh-CN": "顶部通知横幅", "en": "Top Notice Banner" },
         "type": "richtext",
         "default": ""
+      },
+      {
+        "type": "title",
+        "name": { "zh-CN": "认证页、用户控制台与后台", "en": "Auth, User Console & Admin Panel" }
+      },
+      {
+        "key": "authHeadline",
+        "name": { "zh-CN": "登录注册欢迎语", "en": "Auth Welcome Headline" },
+        "type": "string",
+        "default": "登录或创建您的云端账户"
+      },
+      {
+        "key": "consoleWelcome",
+        "name": { "zh-CN": "用户控制台欢迎副标题", "en": "User Console Welcome Subtitle" },
+        "type": "string",
+        "default": "集中管理您的云实例、账单发票、工单与二手交易市场。"
+      },
+      {
+        "key": "adminBrandTag",
+        "name": { "zh-CN": "管理后台角标文字", "en": "Admin Panel Badge Text" },
+        "type": "string",
+        "default": "ADMIN"
       }
     ]
   }

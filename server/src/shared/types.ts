@@ -130,6 +130,8 @@ export interface PublicConfigDTO {
   /** 当前启用的主题标识（内置主题为 default）及动态配置 */
   theme: string;
   themeAreas: import('./themes').ThemeArea[];
+  areaThemes: Record<import('./themes').ThemeArea, string>;
+  areaRules: Record<import('./themes').ThemeArea, import('./themes').ThemeAreaRouteRule>;
   themeRoutes: string[];
   themeExcludeRoutes: string[];
   themeSettings: Record<string, unknown>;

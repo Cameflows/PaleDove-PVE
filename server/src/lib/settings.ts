@@ -181,9 +181,11 @@ export const settingDefaults = {
   themes: {
     active: 'default',
     activeAreasOverride: null,
+    areaThemes: {},
     configs: {},
     customTitle: '',
     customDescription: '',
+    customCss: '',
     customHead: '',
     customBody: '',
   } as import('../shared/index.ts').ThemeStateSettings,
