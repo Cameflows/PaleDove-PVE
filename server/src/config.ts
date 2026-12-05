@@ -43,6 +43,8 @@ const schema = z.object({
   AGENT_RELEASE_CACHE_DIR: z.string().trim().optional(),
   /** 开发者提供的 Incus 客户端证书目录；相对路径以 server 为基准 */
   INCUS_CERT_DIR: z.string().trim().min(1).default('certs/incus'),
+  /** 自定义主题解压目录；相对路径以 server 为基准 */
+  THEME_DIR: z.string().trim().min(1).default('data/themes'),
   /** 资源采集间隔（秒） */
   METRICS_INTERVAL_SEC: z.coerce.number().int().min(10).default(60),
   /** 任务并发数 */
@@ -63,6 +65,7 @@ export const config = {
   // 源码位于 src/config.ts，生产包位于 dist/index.js，两者的上一级均为服务目录。
   webDist: env.WEB_DIST ? resolve(fileURLToPath(new URL('../', import.meta.url)), env.WEB_DIST) : undefined,
   incusCertificateDirectory: resolve(fileURLToPath(new URL('../', import.meta.url)), env.INCUS_CERT_DIR),
+  themeDirectory: resolve(fileURLToPath(new URL('../', import.meta.url)), env.THEME_DIR),
   agentBinaryDirectory: resolve(fileURLToPath(new URL('../', import.meta.url)), env.AGENT_DIST || '../agent/dist'),
   agentReleaseCacheDirectory: env.AGENT_RELEASE_CACHE_DIR ? resolve(fileURLToPath(new URL('../', import.meta.url)), env.AGENT_RELEASE_CACHE_DIR) : undefined,
   isProd: env.NODE_ENV === 'production',

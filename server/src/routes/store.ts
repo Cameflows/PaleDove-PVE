@@ -1,7 +1,7 @@
 import { visibleAnnouncements } from '../services/announcements.ts';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import { z } from 'zod';
-import { BILLING_CYCLES, CYCLE_PRICE_FIELD, LOG_MODULES, type AffLogDTO, type AffSummaryDTO, type CouponQuoteDTO, type MessageDTO, type Paginated, type UserDashboardDTO } from '../shared/index.ts';
+import { BALANCE_LOG_TYPES, BILLING_CYCLES, CYCLE_PRICE_FIELD, LOG_MODULES, type AffLogDTO, type AffSummaryDTO, type BillingSummaryDTO, type CouponQuoteDTO, type MessageDTO, type Paginated, type UserDashboardDTO } from '../shared/index.ts';
 import {
   authGuard,
   consoleGuard,
@@ -20,7 +20,7 @@ import { m, t } from '../i18n/index.ts';
 import { badRequest, notFound } from '../lib/errors.ts';
 import { ensureOAuthBound } from '../services/oauth.ts';
 import { redeemCode } from '../services/billing.ts';
-import { createPurchaseInvoice, invoiceDto } from '../services/invoices.ts';
+import { createPurchaseInvoice, expireOverdueInvoices, invoiceDto } from '../services/invoices.ts';
 import { resolveNodeArchitectures } from '../services/node-architecture.ts';
 import { affLogs, affSummary, withdrawAff } from '../services/aff.ts';
 import { quoteCoupon } from '../services/coupons.ts';
@@ -188,28 +188,45 @@ export default async function storeRoutes(app: FastifyInstance) {
 
   app.get('/api/billing/logs', async (req) => {
     const user = requireUser(req);
-    const q = parse(pageQuery, req.query);
-    const where = { userId: user.id };
+    const q = parse(
+      pageQuery.extend({
+        kind: z.enum(['all', 'recharge', 'charge']).default('all'),
+        type: z.enum(BALANCE_LOG_TYPES).optional(),
+      }),
+      req.query,
+    );
+    const kindWhere: Prisma.BalanceLogWhereInput =
+      q.kind === 'recharge'
+        ? { OR: [{ type: { in: ['RECHARGE', 'REDEEM'] } }, { type: 'ADJUST', amount: { gt: 0 } }] }
+        : q.kind === 'charge'
+          ? { OR: [{ type: { in: ['PURCHASE', 'RENEW', 'REFUND', 'TRANSFER', 'TRAFFIC', 'SWITCH', 'MARKET'] } }, { type: 'ADJUST', amount: { lt: 0 } }] }
+          : {};
+    const where: Prisma.BalanceLogWhereInput = {
+      userId: user.id,
+      AND: [kindWhere, ...(q.type ? [{ type: q.type }] : [])],
+    };
     const [items, total] = await Promise.all([
       prisma.balanceLog.findMany({ where, orderBy: { id: 'desc' }, ...paging(q) }),
       prisma.balanceLog.count({ where }),
     ]);
-    return { items: await toBalanceLogs(items), total, ...q } satisfies Paginated<unknown>;
+    return { items: await toBalanceLogs(items), total, page: q.page, pageSize: q.pageSize } satisfies Paginated<unknown>;
   });
 
-  /** 费用中心汇总：余额、累计充值、累计消费、本月消费 */
-  app.get('/api/billing/summary', async (req) => {
+  /** 费用中心汇总：余额、累计充值、累计消费、本月消费及待支付账单 */
+  app.get('/api/billing/summary', async (req): Promise<BillingSummaryDTO> => {
     const user = requireUser(req);
+    await expireOverdueInvoices(prisma, { userId: user.id });
     const monthStart = dayjs().startOf('month').toDate();
     const sum = async (where: Prisma.BalanceLogWhereInput) => (await prisma.balanceLog.aggregate({ where: { userId: user.id, ...where }, _sum: { amount: true } }))._sum.amount;
     // 消费为负数记账，退款（开通失败等）抵扣消费
     const spendTypes: Prisma.BalanceLogWhereInput = { type: { in: ['PURCHASE', 'RENEW', 'REFUND', 'TRANSFER', 'TRAFFIC', 'MARKET', 'SWITCH'] } };
-    const [spend, totalSpend, monthRecharge, totalRecharge, active] = await Promise.all([
+    const [spend, totalSpend, monthRecharge, totalRecharge, active, pendingInvoices] = await Promise.all([
       sum({ ...spendTypes, createdAt: { gte: monthStart } }),
       sum(spendTypes),
       sum({ type: { in: ['RECHARGE', 'REDEEM'] }, createdAt: { gte: monthStart } }),
       sum({ type: { in: ['RECHARGE', 'REDEEM'] } }),
       prisma.instance.count({ where: { userId: user.id, status: { notIn: ['DELETED', 'DELETING'] } } }),
+      prisma.invoice.aggregate({ where: { userId: user.id, status: 'PENDING' }, _sum: { amount: true }, _count: { _all: true } }),
     ]);
     return {
       balance: money(user.balance),
@@ -218,18 +235,30 @@ export default async function storeRoutes(app: FastifyInstance) {
       monthRecharge: money(monthRecharge),
       totalRecharge: money(totalRecharge),
       activeInstances: active,
+      pendingInvoicesCount: pendingInvoices._count._all,
+      pendingInvoicesAmount: money(pendingInvoices._sum.amount),
     };
   });
 
   app.get('/api/billing/orders', async (req) => {
     const user = requireUser(req);
-    const q = parse(pageQuery, req.query);
-    const where = { userId: user.id };
+    const q = parse(
+      pageQuery.extend({
+        status: z.enum(['PAID', 'REFUNDED']).optional(),
+        type: z.enum(['NEW', 'RENEW']).optional(),
+      }),
+      req.query,
+    );
+    const where: Prisma.OrderWhereInput = {
+      userId: user.id,
+      ...(q.status ? { status: q.status } : {}),
+      ...(q.type ? { type: q.type } : {}),
+    };
     const [items, total] = await Promise.all([
       prisma.order.findMany({ where, include: orderInclude, orderBy: { id: 'desc' }, ...paging(q) }),
       prisma.order.count({ where }),
     ]);
-    return { items: items.map((o) => toOrder(o)), total, ...q };
+    return { items: items.map((o) => toOrder(o)), total, page: q.page, pageSize: q.pageSize };
   });
 
   app.post(

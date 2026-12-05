@@ -6,7 +6,7 @@ import { useT } from '@/i18n';
 import { cn } from '@/lib/cn';
 
 export const inputClass =
-  'h-8.5 w-full min-w-0 rounded-md border border-line bg-surface px-3 text-sm text-fg placeholder:text-fg-4 outline-none ' +
+  'pd-ui-input h-8.5 w-full min-w-0 rounded-md border border-line bg-surface px-3 text-sm text-fg placeholder:text-fg-4 outline-none ' +
   'transition-[border-color,box-shadow,background-color] duration-150 hover:not-disabled:border-line-strong focus:border-focus focus:ring-3 focus:ring-ring hover:focus:border-focus ' +
   'disabled:cursor-not-allowed disabled:bg-surface-2 disabled:text-fg-4 read-only:bg-surface-2 data-invalid:border-danger data-invalid:focus:ring-danger/15';
 

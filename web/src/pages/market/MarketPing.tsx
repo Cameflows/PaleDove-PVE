@@ -15,7 +15,7 @@ import { formatDate } from '@/lib/format';
 
 const NodeTestView = lazy(() => import('@/components/ping/NodeTest').then((module) => ({ default: module.NodeTestView })));
 
-const VERDICT_TONE: Record<MarketPingVerdict, 'success' | 'warning' | 'danger' | 'neutral'> = { NORMAL: 'success', PARTIAL: 'warning', ABNORMAL: 'danger', UNKNOWN: 'neutral' };
+const VERDICT_TONE: Record<MarketPingVerdict, 'success' | 'danger' | 'neutral'> = { NORMAL: 'success', ABNORMAL: 'danger', UNKNOWN: 'neutral' };
 
 /** ICMP 可达性标签；仅有 ICMP 结果不能判定 IP 被墙。 */
 export function PingVerdictTag({ ping }: { ping: MarketPingSummaryDTO }) {
@@ -56,7 +56,13 @@ export function PingSummaryButton({ ping, onOpen }: { ping: MarketPingSummaryDTO
   return (
     <button
       type="button"
-      onClick={onOpen}
+      data-no-press
+      onClick={(event) => {
+        for (const anim of event.currentTarget.getAnimations?.() ?? []) {
+          if (anim.id === 'button-feedback') anim.cancel();
+        }
+        onOpen();
+      }}
       aria-label={t('market.ping.open')}
       className="group block w-full rounded py-0.5 text-left transition-colors hover:bg-surface-2 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
     >
@@ -145,9 +151,9 @@ export function MarketPingDialog({ subject, onClose }: { subject: PingSubject | 
                 <Stat label={t('market.ping.stat.abnormal')} value={abnormal} hint={t('market.ping.stat.abnormalHint', { n: p.failedProvinces })} dot={abnormal ? 'bg-danger' : 'bg-fg-4'} />
                 <Stat
                   label={t('market.ping.stat.status')}
-                  value={<span className={p.verdict === 'NORMAL' ? 'text-success-text' : p.verdict === 'ABNORMAL' ? 'text-danger-text' : p.verdict === 'PARTIAL' ? 'text-warning-text' : 'text-fg-3'}>{t(`market.ping.verdictShort.${p.verdict ?? 'UNKNOWN'}`)}</span>}
+                  value={<span className={p.verdict === 'NORMAL' ? 'text-success-text' : p.verdict === 'ABNORMAL' ? 'text-danger-text' : 'text-fg-3'}>{t(`market.ping.verdictShort.${p.verdict ?? 'UNKNOWN'}`)}</span>}
                   hint={t('market.ping.stat.statusHint')}
-                  dot={p.verdict === 'NORMAL' ? 'bg-success' : p.verdict === 'ABNORMAL' ? 'bg-danger' : p.verdict === 'PARTIAL' ? 'bg-warning' : 'bg-fg-4'}
+                  dot={p.verdict === 'NORMAL' ? 'bg-success' : p.verdict === 'ABNORMAL' ? 'bg-danger' : 'bg-fg-4'}
                 />
               </div>
             )}

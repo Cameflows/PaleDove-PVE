@@ -178,6 +178,15 @@ export const settingDefaults = {
     notice: { enabled: false, title: '', content: '', revision: '' },
     promotion: { enabled: false, title: '', imageUrl: '', planId: null, revision: '' },
   } as import('../shared/index.ts').PopupSettings,
+  themes: {
+    active: 'default',
+    activeAreasOverride: null,
+    configs: {},
+    customTitle: '',
+    customDescription: '',
+    customHead: '',
+    customBody: '',
+  } as import('../shared/index.ts').ThemeStateSettings,
 };
 
 export type SettingKey = keyof typeof settingDefaults;

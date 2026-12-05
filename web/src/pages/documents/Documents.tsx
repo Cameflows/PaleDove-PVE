@@ -1,5 +1,5 @@
 import { useQuery } from '@tanstack/react-query';
-import { ArrowRight, BookOpen, Clock3, FileText, FolderOpen, LifeBuoy, Pin, Search, ShieldCheck, X } from 'lucide-react';
+import { BookOpen, ChevronRight, FileText, FolderOpen, LifeBuoy, Pin, Search, ShieldCheck, X } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { Link, useSearchParams } from 'react-router';
 import type { PublicDocumentsDTO } from '../../shared/index';
@@ -59,19 +59,25 @@ export default function DocumentsPage({ consoleView = false }: { consoleView?: b
         <h2 className="flex min-w-0 items-center gap-2 text-sm font-semibold text-fg"><FolderOpen className="size-4 shrink-0 text-fg-3" aria-hidden /><span className="break-words">{categories.find(cat => cat.id === category)?.name ?? t('documents.allCategories')}</span><span className="shrink-0 text-xs font-normal text-fg-3" role="status">{t('documents.count', { n: rows.length })}</span></h2>
         {filtered && <Button size="sm" variant="ghost" icon={<X />} onClick={clearFilters}>{t('documents.clearFilters')}</Button>}
       </div>
-      {rows.length ? <div className="grid gap-3 md:grid-cols-2 xl:gap-4">{rows.map(doc => {
+      {rows.length ? <div className="divide-y divide-line overflow-hidden rounded-xl border border-line bg-surface">{rows.map(doc => {
         const to = consoleView ? `/console/documents/${doc.slug}${params.size ? `?${params}` : ''}` : doc.kind ? `/${doc.kind}` : `/help/${doc.slug}`;
         const Icon = doc.kind === 'privacy' ? ShieldCheck : FileText;
-        return <Link key={doc.id} to={to} onMouseEnter={() => prefetchRoute(to)} onFocus={() => prefetchRoute(to)} className="group flex min-w-0 flex-col rounded-xl border border-line bg-surface p-4 outline-none transition-[border-color,box-shadow,background-color] hover:border-line-strong hover:bg-surface-2/50 hover:shadow-xs focus-visible:ring-3 focus-visible:ring-ring sm:p-5">
-          <div className="mb-4 flex items-center justify-between gap-3">
-            <span className="flex size-10 items-center justify-center rounded-lg border border-line bg-surface-2 text-fg-2 transition-colors group-hover:bg-surface-3"><Icon className="size-5" aria-hidden /></span>
-            <div className="flex min-w-0 flex-wrap justify-end gap-2 text-xs text-fg-3"><span className="rounded-md bg-surface-3 px-2 py-1 break-words" translate="no">{categories.find(cat => cat.id === doc.categoryId)?.name}</span>{doc.pinned && <span className="inline-flex items-center gap-1 rounded-md border border-line px-2 py-1"><Pin className="size-3" aria-hidden />{t('dash.pinned')}</span>}</div>
+        const catName = categories.find(cat => cat.id === doc.categoryId)?.name;
+        const meta = [catName, doc.updatedAt ? formatDate(doc.updatedAt, 'YYYY-MM-DD') : doc.kind ? t('documents.builtin') : null].filter(Boolean);
+        return <Link key={doc.id} to={to} data-no-press onClick={event => { for (const anim of event.currentTarget.getAnimations?.() ?? []) if (anim.id === 'button-feedback') anim.cancel(); }} onMouseEnter={() => prefetchRoute(to)} onFocus={() => prefetchRoute(to)} className="flex items-center gap-3.5 px-4 py-3.5 outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset sm:px-5">
+          <Icon className="size-4 shrink-0 text-fg-3" aria-hidden />
+          <div className="min-w-0 flex-1">
+            <div className="flex items-center gap-2">
+              <h3 className="truncate text-sm leading-5 font-medium text-fg" translate="no">{doc.title}</h3>
+              {doc.pinned && <span className="inline-flex shrink-0 items-center gap-0.5 text-[11px] text-fg-3"><Pin className="size-3" aria-hidden />{t('dash.pinned')}</span>}
+            </div>
+            <p className={cn('mt-0.5 truncate text-xs leading-5 text-fg-3', !doc.kind && 'font-mono text-fg-4')}>
+              {doc.kind ? t(doc.kind === 'privacy' ? 'documents.privacyDescription' : 'documents.termsDescription') : `/help/${doc.slug}`}
+            </p>
           </div>
-          <h3 className="text-base leading-6 font-semibold break-words text-fg" translate="no">{doc.title}</h3>
-          {doc.kind && <p className="mt-1.5 text-[13px] leading-6 text-fg-3">{t(doc.kind === 'privacy' ? 'documents.privacyDescription' : 'documents.termsDescription')}</p>}
-          <div className="mt-auto flex flex-wrap items-center justify-between gap-x-3 gap-y-2 pt-5">
-            <span className="inline-flex items-center gap-1.5 text-xs text-fg-3">{doc.updatedAt ? <><Clock3 className="size-3.5 shrink-0" aria-hidden /><time dateTime={doc.updatedAt}>{formatDate(doc.updatedAt, 'YYYY-MM-DD')}</time></> : doc.kind ? t('documents.builtin') : null}</span>
-            <span className="inline-flex shrink-0 items-center gap-1.5 text-xs font-medium text-fg-2 group-hover:text-fg">{t('documents.read')}<ArrowRight className="size-3.5 transition-transform motion-safe:group-hover:translate-x-0.5" aria-hidden /></span>
+          <div className="flex shrink-0 items-center gap-3 text-xs text-fg-4">
+            {meta.length > 0 && <span className="tabular hidden sm:inline">{meta.join(' · ')}</span>}
+            <ChevronRight className="size-4 shrink-0" aria-hidden />
           </div>
         </Link>;
       })}</div> : <div className="rounded-xl border border-dashed border-line bg-surface-2/40"><Empty icon={<Search />} title={t('documents.empty')} description={t('documents.emptyHint')} action={filtered && <Button size="sm" onClick={clearFilters}>{t('documents.clearFilters')}</Button>} /></div>}

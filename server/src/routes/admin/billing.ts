@@ -2,6 +2,7 @@ import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import {
   BALANCE_LOG_TYPES,
+  BILLING_CYCLES,
   INVOICE_STATUSES,
   INVOICE_TYPES,
   type AdminInvoiceDTO,
@@ -13,13 +14,14 @@ import {
   type BalanceLogType,
   type BillingRecordKind,
 } from '../../shared/index.ts';
-import { adminGuard, idParam, pageQuery, paging, parse } from '../../lib/http.ts';
+import { adminGuard, idParam, logActivity, pageQuery, paging, parse, requireAdmin } from '../../lib/http.ts';
 import { notFound } from '../../lib/errors.ts';
 import { containsInsensitive, isSqlite, prisma, Prisma } from '../../lib/prisma.ts';
 import { dayjs } from '../../lib/time.ts';
 import { money, orderInclude, toBalanceLogs, toInvoice, toOrder } from '../../services/serializers.ts';
-import { invoiceDetailDto } from '../../services/invoices.ts';
+import { adminCancelInvoice, adminPayInvoice, expireOverdueInvoices, invoiceDetailDto } from '../../services/invoices.ts';
 import { billingChange, billingPeriods } from '../../services/billing-report.ts';
+import { PAYMENT_TTL_MS } from '../../services/payments/payments.ts';
 import { m, t } from '../../i18n/index.ts';
 
 /** 市场买卖是用户间转账，不混入服务收入；切换机房失败退费也按实际流水抵减。 */
@@ -82,7 +84,9 @@ export default async function adminBillingRoutes(app: FastifyInstance) {
         const all = { lt: asOf };
         const sum = (types: BalanceLogType[], range: Range = all) => sumLogs(tx, types, range);
         const income = async (range: Range) => (await sum(SERVICE_TYPES, range)).amount.negated();
-        const soon = now.add(7, 'day').toDate();
+        const soon = dayjs(asOf).add(7, 'day').toDate();
+        const trendStart = dayjs(asOf).subtract(29, 'day').startOf('day');
+        const trendRange: Range = { gte: trendStart.toDate(), lt: asOf };
         const alive = { status: { notIn: ['DELETED' as const, 'DELETING' as const] } };
 
         const [
@@ -113,6 +117,10 @@ export default async function adminBillingRoutes(app: FastifyInstance) {
           nightDiscount,
           couponDiscount,
           monthOrders,
+          pendingInvoices,
+          pendingPayments,
+          trendLogs,
+          trendOrders,
         ] = await Promise.all([
           serviceSummary(tx, all),
           income(today),
@@ -131,11 +139,11 @@ export default async function adminBillingRoutes(app: FastifyInstance) {
           sum(['ADJUST']),
           tx.user.aggregate({ where: { balance: { gt: 0 } }, _sum: { balance: true }, _count: { _all: true } }),
           tx.instance.count({ where: alive }),
-          tx.instance.count({ where: { ...alive, expiresAt: { lte: now.toDate() } } }),
-          tx.instance.count({ where: { ...alive, status: 'SUSPENDED', expiresAt: { gt: now.toDate() } } }),
+          tx.instance.count({ where: { ...alive, expiresAt: { lte: asOf } } }),
+          tx.instance.count({ where: { ...alive, status: 'SUSPENDED', expiresAt: { gt: asOf } } }),
           tx.instance.count({ where: { ...alive, price: 0 } }),
           tx.instance.count({ where: { ...alive, autoRenew: true } }),
-          tx.instance.count({ where: { ...alive, expiresAt: { gt: now.toDate(), lte: soon } } }),
+          tx.instance.count({ where: { ...alive, expiresAt: { gt: asOf, lte: soon } } }),
           // 按产品统计：已支付的新购与续费订单
           tx.order.groupBy({ by: ['planId'], where: { status: 'PAID', createdAt: all }, _sum: { amount: true }, _count: { _all: true } }),
           tx.order.aggregate({ where: { status: 'PAID', discount: { gt: 0 }, createdAt: all }, _sum: { discount: true }, _count: { _all: true } }),
@@ -144,8 +152,55 @@ export default async function adminBillingRoutes(app: FastifyInstance) {
           isSqlite
             ? Promise.all((['NEW', 'RENEW'] as const).map(async type => ({ type, ...await tx.order.aggregate({ where: { status: 'PAID', type, createdAt: month }, _sum: { amount: true, discount: true }, _count: { _all: true } }) })))
             : tx.order.groupBy({ by: ['type'], where: { status: 'PAID', createdAt: month }, _sum: { amount: true, discount: true }, _count: { _all: true } }),
+          tx.invoice.aggregate({
+            where: { status: 'PENDING', createdAt: all, OR: [{ expiresAt: null }, { expiresAt: { gt: asOf } }] },
+            _sum: { amount: true },
+            _count: { _all: true },
+          }),
+          tx.payment.aggregate({
+            where: { status: 'PENDING', createdAt: { gte: new Date(asOf.getTime() - PAYMENT_TTL_MS), lt: asOf } },
+            _sum: { amount: true },
+            _count: { _all: true },
+          }),
+          tx.balanceLog.findMany({
+            where: { type: { in: [...SERVICE_TYPES, ...RECHARGE_TYPES] }, createdAt: trendRange },
+            select: { type: true, amount: true, createdAt: true },
+          }),
+          tx.order.findMany({
+            where: { status: 'PAID', createdAt: trendRange },
+            select: { createdAt: true },
+          }),
         ]);
         const monthDiscounted = await tx.order.count({ where: { status: 'PAID', createdAt: month, discount: { gt: 0 } } });
+
+        const dailyMap = new Map<string, { income: Prisma.Decimal; recharge: Prisma.Decimal; orders: number }>();
+        for (let i = 0; i < 30; i++) {
+          dailyMap.set(trendStart.add(i, 'day').format('YYYY-MM-DD'), {
+            income: new Prisma.Decimal(0),
+            recharge: new Prisma.Decimal(0),
+            orders: 0,
+          });
+        }
+        const serviceTypeSet = new Set<BalanceLogType>(SERVICE_TYPES);
+        for (const row of trendLogs) {
+          const bucket = dailyMap.get(dayjs(row.createdAt).format('YYYY-MM-DD'));
+          if (!bucket) continue;
+          if (serviceTypeSet.has(row.type)) {
+            bucket.income = bucket.income.minus(row.amount);
+          } else {
+            bucket.recharge = bucket.recharge.plus(row.amount);
+          }
+        }
+        for (const row of trendOrders) {
+          const bucket = dailyMap.get(dayjs(row.createdAt).format('YYYY-MM-DD'));
+          if (bucket) bucket.orders += 1;
+        }
+        const dailyTrend = [...dailyMap.entries()].map(([date, v]) => ({
+          date,
+          income: v.income.toDecimalPlaces(2).toNumber(),
+          recharge: v.recharge.toDecimalPlaces(2).toNumber(),
+          orders: v.orders,
+        }));
 
         const plans = await tx.plan.findMany({
           where: { id: { in: byPlan.map((r) => r.planId).filter((x): x is number => x !== null) } },
@@ -219,6 +274,9 @@ export default async function adminBillingRoutes(app: FastifyInstance) {
             autoRenew,
             expiringSoon,
           },
+          pendingInvoices: { amount: money(pendingInvoices._sum.amount), count: pendingInvoices._count._all },
+          pendingPayments: { amount: money(pendingPayments._sum.amount), count: pendingPayments._count._all },
+          dailyTrend,
         };
       },
       { isolationLevel: reportIsolation },
@@ -226,8 +284,8 @@ export default async function adminBillingRoutes(app: FastifyInstance) {
   });
 
   const invoiceInclude = {
-    user: { select: { id: true, username: true, email: true } },
-    instance: { select: { hostname: true, type: true } },
+    user: { select: { id: true, username: true, email: true, balance: true } },
+    instance: { select: { hostname: true, type: true, billingCycle: true } },
     plan: { select: { name: true, product: { select: { name: true } } } },
   } satisfies Prisma.InvoiceInclude;
 
@@ -239,6 +297,7 @@ export default async function adminBillingRoutes(app: FastifyInstance) {
       startAt: z.iso.datetime({ offset: true }).optional(),
       endAt: z.iso.datetime({ offset: true }).optional(),
     }).refine(v => !v.startAt || !v.endAt || new Date(v.startAt) < new Date(v.endAt), { path: ['endAt'], message: m('invoice.invalidDateRange') }), req.query);
+    await expireOverdueInvoices(prisma);
     const where: Prisma.InvoiceWhereInput = {
       ...(q.status ? { status: q.status } : {}),
       ...(q.type ? { type: q.type } : {}),
@@ -266,7 +325,7 @@ export default async function adminBillingRoutes(app: FastifyInstance) {
       const nightMarket = money(night._sum.discount);
       const coupon = money(coupons._sum.discount);
       return {
-        items: items.map(row => ({ ...toInvoice(row), user: row.user })),
+        items: items.map(row => ({ ...toInvoice(row), user: { id: row.user.id, username: row.user.username, email: row.user.email, balance: money(row.user.balance) } })),
         total, page: q.page, pageSize: q.pageSize,
         pending: { amount: money(pending._sum.amount), count: pending._count._all },
         paid: { amount: money(paid._sum.amount), count: paid._count._all },
@@ -277,9 +336,28 @@ export default async function adminBillingRoutes(app: FastifyInstance) {
 
   app.get('/api/admin/billing/invoices/:id', async (req): Promise<AdminInvoiceDTO> => {
     const { id } = parse(idParam, req.params);
+    await expireOverdueInvoices(prisma, { id });
     const row = await prisma.invoice.findUnique({ where: { id }, include: invoiceInclude });
     if (!row) throw notFound(t('invoice.notFound'));
-    return { ...await invoiceDetailDto(row), user: row.user };
+    return { ...await invoiceDetailDto(row), user: { id: row.user.id, username: row.user.username, email: row.user.email, balance: money(row.user.balance) } };
+  });
+
+  app.post('/api/admin/billing/invoices/:id/cancel', async (req): Promise<AdminInvoiceDTO> => {
+    const admin = requireAdmin(req);
+    const { id } = parse(idParam, req.params);
+    const updated = await adminCancelInvoice(id);
+    await logActivity(req, admin.id, 'admin.invoice_cancel', updated.no);
+    const row = await prisma.invoice.findUniqueOrThrow({ where: { id }, include: invoiceInclude });
+    return { ...await invoiceDetailDto(row), user: { id: row.user.id, username: row.user.username, email: row.user.email, balance: money(row.user.balance) } };
+  });
+
+  app.post('/api/admin/billing/invoices/:id/pay', async (req): Promise<AdminInvoiceDTO> => {
+    const admin = requireAdmin(req);
+    const { id } = parse(idParam, req.params);
+    const updated = await adminPayInvoice(id);
+    await logActivity(req, admin.id, 'admin.invoice_pay', updated.no);
+    const row = await prisma.invoice.findUniqueOrThrow({ where: { id }, include: invoiceInclude });
+    return { ...await invoiceDetailDto(row), user: { id: row.user.id, username: row.user.username, email: row.user.email, balance: money(row.user.balance) } };
   });
 
   app.get('/api/admin/billing/records', async (req): Promise<AdminBillingRecordsDTO> => {
@@ -322,12 +400,20 @@ export default async function adminBillingRoutes(app: FastifyInstance) {
 
   app.get('/api/admin/orders', async (req): Promise<AdminOrdersDTO> => {
     const q = parse(
-      pageQuery.extend({ q: z.string().trim().max(100).optional(), userId: z.coerce.number().int().optional(), status: z.enum(['PAID', 'REFUNDED']).optional() }),
+      pageQuery.extend({
+        q: z.string().trim().max(100).optional(),
+        userId: z.coerce.number().int().optional(),
+        status: z.enum(['PAID', 'REFUNDED']).optional(),
+        type: z.enum(['NEW', 'RENEW']).optional(),
+        cycle: z.enum(BILLING_CYCLES).optional(),
+      }),
       req.query,
     );
     const where: Prisma.OrderWhereInput = {
       ...(q.userId ? { userId: q.userId } : {}),
       ...(q.status ? { status: q.status } : {}),
+      ...(q.type ? { type: q.type } : {}),
+      ...(q.cycle ? { cycle: q.cycle } : {}),
       ...(q.q
         ? {
             OR: [

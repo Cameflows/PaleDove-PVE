@@ -33,6 +33,7 @@ ENV NODE_ENV=production \
     PORT=3000 \
     WEB_DIST=/app/web/dist \
     UPLOAD_DIR=/app/server/data/uploads \
+    THEME_DIR=/app/server/data/themes \
     INCUS_CERT_DIR=/app/server/certs/incus \
     AGENT_RELEASE_CACHE_DIR=/app/server/data/agent-release-cache
 
@@ -48,7 +49,7 @@ COPY --from=build /app/web/dist /app/web/dist
 COPY --from=build /app/server/scripts/docker ./scripts/docker
 COPY docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 
-RUN mkdir -p data/uploads data/agent-release-cache certs/incus \
+RUN mkdir -p data/uploads data/themes data/agent-release-cache certs/incus \
     && chown -R node:node data \
     && sed -i 's/\r$//' /usr/local/bin/docker-entrypoint.sh \
     && chmod 755 /usr/local/bin/docker-entrypoint.sh

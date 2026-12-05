@@ -76,8 +76,13 @@ function createDispatcher(opts: HttpIncusOptions): { origin: string; dispatcher:
     const socketPath = opts.endpoint.slice('unix://'.length);
     return { origin: 'http://incus.local', dispatcher: new Agent({ connect: { socketPath } }) };
   }
-  const url = new URL(opts.endpoint);
-  if (url.protocol !== 'https:') throw new Error(t('incus.httpsOnly'));
+  let url: URL;
+  try {
+    url = new URL(opts.endpoint);
+  } catch {
+    throw new IncusError(t('incus.invalidEndpoint', { endpoint: opts.endpoint }), 502);
+  }
+  if (url.protocol !== 'https:') throw new IncusError(t('incus.httpsOnly'), 502);
   const pinned = normalizeFingerprint(opts.fingerprint);
   const base = buildConnector({
     cert: opts.cert,
@@ -137,17 +142,27 @@ export class HttpIncusClient implements IncusApi {
     path: string,
     init: { body?: string | Buffer; headers?: Record<string, string>; timeout?: number } = {},
   ): Promise<{ statusCode: number; headers: Record<string, string | string[] | undefined>; body: Buffer }> {
-    const res = await this.dispatcher.request({
-      origin: this.origin,
-      path,
-      method,
-      headers: init.headers,
-      body: init.body,
-      headersTimeout: init.timeout ?? this.requestTimeout,
-      bodyTimeout: init.timeout ?? this.requestTimeout,
-    });
-    const body = Buffer.from(await res.body.arrayBuffer());
-    return { statusCode: res.statusCode, headers: res.headers, body };
+    try {
+      const res = await this.dispatcher.request({
+        origin: this.origin,
+        path,
+        method,
+        headers: init.headers,
+        body: init.body,
+        headersTimeout: init.timeout ?? this.requestTimeout,
+        bodyTimeout: init.timeout ?? this.requestTimeout,
+      });
+      const body = Buffer.from(await res.body.arrayBuffer());
+      return { statusCode: res.statusCode, headers: res.headers, body };
+    } catch (err) {
+      if (err instanceof IncusError) throw err;
+      const cause = err && typeof err === 'object' && 'cause' in err ? (err as { cause?: unknown }).cause : undefined;
+      const message =
+        (cause instanceof Error && cause.message) ||
+        (err instanceof Error && err.message) ||
+        t('incus.connectFailed');
+      throw new IncusError(message, 502);
+    }
   }
 
   /** 发送请求；异步操作会等待其完成并返回操作对象 */

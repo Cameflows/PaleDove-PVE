@@ -1,16 +1,35 @@
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { CalendarDays, CreditCard, Gift, HandCoins, LoaderCircle, Plus, Receipt, Wallet, X } from 'lucide-react';
+import { CalendarDays, CreditCard, Gift, HandCoins, LoaderCircle, Plus, Receipt, ReceiptText, Wallet, X } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { useSearchParams } from 'react-router';
+import { Link, useSearchParams } from 'react-router';
 import QRCode from 'qrcode';
-import { ZERO_DECIMAL_CURRENCIES, type BalanceLogDTO, type CreatePaymentResultDTO, type OrderDTO, type Paginated, type PayActionDTO, type PaymentDTO, type PayOptionDTO, type PayOptionsDTO } from '../../../shared/index';
+import {
+  BALANCE_LOG_TYPES,
+  PAYMENT_STATUSES,
+  ZERO_DECIMAL_CURRENCIES,
+  type BalanceLogDTO,
+  type BalanceLogType,
+  type BillingRecordKind,
+  type BillingSummaryDTO,
+  type CreatePaymentResultDTO,
+  type OrderDTO,
+  type OrderStatus,
+  type OrderType,
+  type Paginated,
+  type PayActionDTO,
+  type PaymentDTO,
+  type PaymentStatus,
+  type PayOptionDTO,
+  type PayOptionsDTO,
+} from '../../../shared/index';
 import { AmountText } from '@/components/billing/AmountText';
-import { PageHeader } from '@/components/page';
+import { PageHeader, Toolbar } from '@/components/page';
 import { PaymentStatusBadge } from '@/components/status';
-import { Button } from '@/components/ui/button';
+import { Button, LinkButton } from '@/components/ui/button';
 import { Modal } from '@/components/ui/dialog';
 import { Input, InputGroup } from '@/components/ui/input';
-import { Alert, Badge, Card, Empty, Tag } from '@/components/ui/misc';
+import { Alert, Badge, Card, CopyButton, Empty, Tag } from '@/components/ui/misc';
+import { Select } from '@/components/ui/select';
 import { DataTable, Pagination } from '@/components/ui/table';
 import { TabBar } from '@/components/ui/tabs';
 import { useI18n, useT } from '@/i18n';
@@ -20,7 +39,6 @@ import { formatDate, formatMoney } from '@/lib/format';
 import { useCurrency, useMe } from '@/lib/queries';
 import { toast } from '@/lib/toast';
 import { Stat, StatStrip } from '@/pages/admin/catalog/product-ui';
-import type { BillingSummary } from '../Dashboard';
 
 /** 订单金额：实付，用了优惠码时下方注明减免与优惠码 */
 export function OrderAmount({ order, currency }: { order: OrderDTO; currency: string }) {
@@ -48,9 +66,16 @@ export function OrderContent({ order }: { order: OrderDTO }) {
   const { L } = useI18n();
   const sub = [order.plan?.product, order.plan?.name, order.instance && L.instanceType[order.instance.type]].filter(Boolean).join(' · ');
   if (!order.instance && !sub) return <span className="text-[13px] text-fg">{order.description ?? '—'}</span>;
+  const host = order.instance?.hostname ?? order.description;
   return (
     <span className="block min-w-0 leading-tight">
-      <span className="block truncate font-mono text-[13px] font-medium text-fg">{order.instance?.hostname ?? order.description}</span>
+      {order.instanceId && order.instance ? (
+        <Link to={`/console/instances/${order.instanceId}`} className="block truncate font-mono text-[13px] font-medium text-fg hover:underline">
+          {host}
+        </Link>
+      ) : (
+        <span className="block truncate font-mono text-[13px] font-medium text-fg">{host}</span>
+      )}
       {sub && <span className="mt-0.5 block truncate text-xs text-fg-3">{sub}</span>}
     </span>
   );
@@ -133,20 +158,28 @@ function QrCanvas({ text }: { text: string }) {
   return <canvas ref={ref} className="mx-auto rounded bg-white" />;
 }
 
-/** 在线充值：金额（预设 / 自定义）、支付方式（每个渠道各自的金额范围和手续费） */
-function TopUpDialog({ open, onOpenChange, payment }: { open: boolean; onOpenChange: (o: boolean) => void; payment: PayOptionsDTO | undefined }) {
+/** 在线充值：金额（预设 / 自定义 / 账单差额直充）、支付方式（每个渠道各自的金额范围和手续费） */
+function TopUpDialog({
+  open,
+  onOpenChange,
+  payment,
+  initialAmount,
+}: {
+  open: boolean;
+  onOpenChange: (o: boolean) => void;
+  payment: PayOptionsDTO | undefined;
+  initialAmount?: string | null;
+}) {
   const t = useT();
   const currency = useCurrency();
   const qc = useQueryClient();
   const { data: me } = useMe();
   const options = useMemo(() => payment?.options ?? [], [payment]);
-  // 预设金额：任一支付方式能用就显示
   const presets = useMemo(() => PRESETS.filter((v) => options.some((o) => v >= o.minAmount && (!o.maxAmount || v <= o.maxAmount))), [options]);
   const [preset, setPreset] = useState<number | 'custom'>(50);
   const [custom, setCustom] = useState('');
   const [selected, setSelected] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
-  // 接口下单返回二维码 / 页面时，在弹窗里展示，并可点“我已完成支付”查询结果
   const [pending, setPending] = useState<{ no: string; qr?: string; html?: string } | null>(null);
   const money = (v: number | string) => formatMoney(v, currency);
   const rangeText = (lo: number, hi: number) => (hi > 0 ? `${money(lo)} - ${money(hi)}` : t('billing.rangeFrom', { min: money(lo) }));
@@ -155,9 +188,17 @@ function TopUpDialog({ open, onOpenChange, payment }: { open: boolean; onOpenCha
     if (!open) return;
     setError(null);
     setPending(null);
-    setPreset(presets.includes(50) ? 50 : (presets[0] ?? 'custom'));
-    setCustom('');
-    setSelected((cur) => (cur && options.some((o) => keyOf(o) === cur) ? cur : options[0] ? keyOf(options[0]) : null));
+    const defaultOpt = options[0] ?? null;
+    setSelected((cur) => (cur && options.some((o) => keyOf(o) === cur) ? cur : defaultOpt ? keyOf(defaultOpt) : null));
+    const parsed = initialAmount ? Math.round(Number(initialAmount) * 100) / 100 : NaN;
+    if (Number.isFinite(parsed) && parsed > 0) {
+      const clamped = defaultOpt ? Math.max(parsed, defaultOpt.minAmount) : parsed;
+      setPreset('custom');
+      setCustom(clamped.toFixed(2).replace(/\.00$/, ''));
+    } else {
+      setPreset(presets.includes(50) ? 50 : (presets[0] ?? 'custom'));
+      setCustom('');
+    }
   }, [open]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const option = options.find((o) => keyOf(o) === selected) ?? null;
@@ -167,13 +208,11 @@ function TopUpDialog({ open, onOpenChange, payment }: { open: boolean; onOpenCha
   const entered = preset !== 'custom' || !!custom;
   const amountOk = Number.isFinite(amount) && amount > 0 && amount >= min && (!max || amount <= max);
   const fee = option && amountOk ? feeOf(option, amount) : 0;
-  // 外币渠道：人民币应付金额 × 实时汇率，向上取到最小单位（Stripe 的日元等无小数位货币按整数）
   const foreign = option && option.currency !== 'CNY' ? option : null;
   const digits = foreign && foreign.method === 'stripe' && ZERO_DECIMAL_CURRENCIES.includes(foreign.currency) ? 0 : 2;
   const charge = foreign?.rate && amountOk ? `${ceilTo((amount + fee) * foreign.rate, digits).toFixed(digits)} ${foreign.currency}` : null;
 
   const run = (a: PayActionDTO, no: string) => {
-    // 只跳转到网页或支付 App 的地址，拒绝 javascript: / data: 这类会在本站执行的地址
     if (a.kind === 'redirect') {
       if (/^\s*(javascript|data|vbscript|blob|file):/i.test(a.url)) throw new Error(t('billing.unsafeUrl'));
       window.location.href = a.url;
@@ -205,6 +244,7 @@ function TopUpDialog({ open, onOpenChange, payment }: { open: boolean; onOpenCha
         setPending(null);
         onOpenChange(false);
         void qc.invalidateQueries({ queryKey: ['me'] });
+        void qc.invalidateQueries({ queryKey: ['billing-summary'] });
         void qc.invalidateQueries({ queryKey: ['billing-logs'] });
         void qc.invalidateQueries({ queryKey: ['payments'] });
       } else toast.info(t('billing.notPaidYet'));
@@ -233,7 +273,6 @@ function TopUpDialog({ open, onOpenChange, payment }: { open: boolean; onOpenCha
             <div className="text-[13px] text-fg-3">{t('billing.scanHint')}</div>
           </div>
         )}
-        {/* 支付网关返回的页面放进沙箱：不允许同源，脚本拿不到本站的接口和数据 */}
         {pending.html && (
           <iframe
             title={t('billing.scanTitle')}
@@ -415,6 +454,7 @@ function PaymentResult({ no, canceled, onDismiss }: { no: string; canceled: bool
   useEffect(() => {
     if (status === 'PAID') {
       void qc.invalidateQueries({ queryKey: ['me'] });
+      void qc.invalidateQueries({ queryKey: ['billing-summary'] });
       void qc.invalidateQueries({ queryKey: ['billing-logs'] });
       void qc.invalidateQueries({ queryKey: ['payments'] });
     }
@@ -424,36 +464,84 @@ function PaymentResult({ no, canceled, onDismiss }: { no: string; canceled: bool
       <X className="size-4" />
     </button>
   );
-  if (q.error) return <Alert tone="danger" title={errorText(q.error)} action={close} className="mb-5" />;
+  if (q.error) return <Alert tone="danger" title={errorText(q.error)} action={close} className="mb-4" />;
   if (!q.data) return null;
   const p = q.data;
   if (p.status === 'PAID')
-    return <Alert tone="success" title={t('billing.result.paid', { amount: formatMoney(p.amount, currency) })} action={close} className="mb-5">{t('billing.result.no', { no: p.no })}</Alert>;
+    return <Alert tone="success" title={t('billing.result.paid', { amount: formatMoney(p.amount, currency) })} action={close} className="mb-4">{t('billing.result.no', { no: p.no })}</Alert>;
   if (p.status === 'FAILED' || p.status === 'EXPIRED')
-    return <Alert tone="danger" title={t('billing.result.failed')} action={close} className="mb-5">{t('billing.result.no', { no: p.no })}</Alert>;
+    return <Alert tone="danger" title={t('billing.result.failed')} action={close} className="mb-4">{t('billing.result.no', { no: p.no })}</Alert>;
   if (canceled)
-    return <Alert tone="neutral" title={t('billing.result.canceled')} action={close} className="mb-5">{t('billing.result.no', { no: p.no })}</Alert>;
+    return <Alert tone="neutral" title={t('billing.result.canceled')} action={close} className="mb-4">{t('billing.result.no', { no: p.no })}</Alert>;
   return (
-    <Alert tone="primary" title={t('billing.result.pending')} action={<LoaderCircle className="size-4 animate-spin" />} className="mb-5">
+    <Alert tone="primary" title={t('billing.result.pending')} action={<LoaderCircle className="size-4 animate-spin" />} className="mb-4">
       {t('billing.result.pendingDesc')}
     </Alert>
   );
 }
 
+const USER_LOG_TYPES: Record<BillingRecordKind, readonly BalanceLogType[]> = {
+  all: BALANCE_LOG_TYPES,
+  recharge: ['RECHARGE', 'REDEEM', 'ADJUST'],
+  charge: ['PURCHASE', 'RENEW', 'REFUND', 'TRANSFER', 'TRAFFIC', 'SWITCH', 'MARKET', 'ADJUST'],
+};
+
 function Logs() {
   const { t, L } = useI18n();
   const currency = useCurrency();
+  const [kind, setKind] = useState<BillingRecordKind>('all');
+  const [type, setType] = useState<BalanceLogType | 'ALL'>('ALL');
   const [page, setPage] = useState(1);
   const q = useQuery({
-    queryKey: ['billing-logs', page],
-    queryFn: () => api.get<Paginated<BalanceLogDTO>>('/billing/logs', { page, pageSize: 20 }),
+    queryKey: ['billing-logs', kind, type, page],
+    queryFn: () =>
+      api.get<Paginated<BalanceLogDTO>>('/billing/logs', {
+        kind: kind === 'all' ? undefined : kind,
+        type: type === 'ALL' ? undefined : type,
+        page,
+        pageSize: 20,
+      }),
     placeholderData: keepPreviousData,
   });
   return (
     <>
+      <Toolbar right={q.data && <span className="pt-2 text-xs text-fg-3">{t('common.pageInfoFull', { total: q.data.total, page, pages: Math.max(1, Math.ceil(q.data.total / 20)) })}</span>}>
+        <Select<BillingRecordKind>
+          aria-label={t('billingAdmin.recordScope')}
+          className="sm:w-40"
+          value={kind}
+          onChange={(next) => {
+            setKind(next);
+            setType('ALL');
+            setPage(1);
+          }}
+          options={(['all', 'recharge', 'charge'] as const).map((k) => ({
+            value: k,
+            label: t(`billing.logScope.${k}`),
+            description: t(`billing.logScopeDesc.${k}`),
+          }))}
+        />
+        <Select<BalanceLogType | 'ALL'>
+          aria-label={t('common.type')}
+          className="sm:w-44"
+          value={type}
+          onChange={(next) => {
+            setType(next);
+            setPage(1);
+          }}
+          options={[
+            { value: 'ALL', label: t('billing.allLogTypes'), description: t(`billing.logScopeDesc.${kind}`) },
+            ...USER_LOG_TYPES[kind].map((ty) => ({
+              value: ty,
+              label: L.balanceLogType[ty],
+              description: t(`billingAdmin.typeHint.${ty}`),
+            })),
+          ]}
+        />
+      </Toolbar>
       <DataTable
         rows={q.data?.items}
-        loading={q.isLoading || q.isPlaceholderData}
+        loading={q.isLoading}
         refreshing={q.isFetching}
         rowKey={(l) => l.id}
         empty={<Empty title={t('billing.noLogs')} />}
@@ -473,17 +561,55 @@ function Logs() {
 function Orders() {
   const { t, L } = useI18n();
   const currency = useCurrency();
+  const [status, setStatus] = useState<OrderStatus | 'ALL'>('ALL');
+  const [type, setType] = useState<OrderType | 'ALL'>('ALL');
   const [page, setPage] = useState(1);
   const q = useQuery({
-    queryKey: ['billing-orders', page],
-    queryFn: () => api.get<Paginated<OrderDTO>>('/billing/orders', { page, pageSize: 20 }),
+    queryKey: ['billing-orders', status, type, page],
+    queryFn: () =>
+      api.get<Paginated<OrderDTO>>('/billing/orders', {
+        status: status === 'ALL' ? undefined : status,
+        type: type === 'ALL' ? undefined : type,
+        page,
+        pageSize: 20,
+      }),
     placeholderData: keepPreviousData,
   });
   return (
     <>
+      <Toolbar>
+        <Select<OrderStatus | 'ALL'>
+          aria-label={t('common.status')}
+          className="sm:w-44"
+          value={status}
+          onChange={(next) => {
+            setStatus(next);
+            setPage(1);
+          }}
+          options={[
+            { value: 'ALL', label: t('billing.allOrderStatuses'), description: t('billing.orderStatusDesc.ALL') },
+            { value: 'PAID', label: t('common.paid'), description: t('billing.orderStatusDesc.PAID') },
+            { value: 'REFUNDED', label: t('common.refunded'), description: t('billing.orderStatusDesc.REFUNDED') },
+          ]}
+        />
+        <Select<OrderType | 'ALL'>
+          aria-label={t('common.type')}
+          className="sm:w-44"
+          value={type}
+          onChange={(next) => {
+            setType(next);
+            setPage(1);
+          }}
+          options={[
+            { value: 'ALL', label: t('billing.allOrderTypes'), description: t('billing.orderTypeDesc.ALL') },
+            { value: 'NEW', label: t('common.orderNew'), description: t('billing.orderTypeDesc.NEW') },
+            { value: 'RENEW', label: t('common.orderRenew'), description: t('billing.orderTypeDesc.RENEW') },
+          ]}
+        />
+      </Toolbar>
       <DataTable
         rows={q.data?.items}
-        loading={q.isLoading || q.isPlaceholderData}
+        loading={q.isLoading}
         refreshing={q.isFetching}
         rowKey={(o) => o.id}
         empty={<Empty title={t('billing.noOrders')} />}
@@ -492,13 +618,25 @@ function Orders() {
           { key: 'type', header: t('common.type'), cell: (o) => <Tag tone={o.type === 'NEW' ? 'primary' : 'neutral'}>{o.type === 'NEW' ? t('common.orderNew') : t('common.orderRenew')}</Tag> },
           { key: 'cycle', header: t('store.cycle'), cell: (o) => L.billingCycle[o.cycle] },
           { key: 'amount', header: t('common.amount'), cell: (o) => <OrderAmount order={o} currency={currency} /> },
-          { key: 'status', header: t('common.status'), cell: (o) => (
+          {
+            key: 'status',
+            header: t('common.status'),
+            cell: (o) => (
               <Badge tone={o.status === 'PAID' ? 'success' : 'warning'} dot>
                 {o.status === 'PAID' ? t('common.paid') : t('common.refunded')}
               </Badge>
             ),
           },
-          { key: 'no', header: t('billing.orderNo'), cell: (o) => <span className="font-mono text-xs text-fg-2">{o.no}</span> },
+          {
+            key: 'no',
+            header: t('billing.orderNo'),
+            cell: (o) => (
+              <span className="inline-flex items-center gap-1 font-mono text-xs text-fg-2">
+                {o.no}
+                <CopyButton value={o.no} />
+              </span>
+            ),
+          },
           { key: 'time', header: t('common.time'), cell: (o) => <span className="tabular text-xs text-fg-2">{formatDate(o.createdAt)}</span> },
         ]}
       />
@@ -508,27 +646,80 @@ function Orders() {
 }
 
 function Payments() {
-  const t = useT();
+  const { t, L } = useI18n();
   const currency = useCurrency();
+  const [status, setStatus] = useState<PaymentStatus | 'ALL'>('ALL');
   const [page, setPage] = useState(1);
   const q = useQuery({
-    queryKey: ['payments', page],
-    queryFn: () => api.get<Paginated<PaymentDTO>>('/payments', { page, pageSize: 20 }),
+    queryKey: ['payments', status, page],
+    queryFn: () =>
+      api.get<Paginated<PaymentDTO>>('/payments', {
+        status: status === 'ALL' ? undefined : status,
+        page,
+        pageSize: 20,
+      }),
     placeholderData: keepPreviousData,
   });
   return (
     <>
+      <Toolbar>
+        <Select<PaymentStatus | 'ALL'>
+          aria-label={t('common.status')}
+          className="sm:w-44"
+          value={status}
+          onChange={(next) => {
+            setStatus(next);
+            setPage(1);
+          }}
+          options={[
+            { value: 'ALL', label: t('billing.allPaymentStatuses'), description: t('billing.payStatusDesc.ALL') },
+            ...PAYMENT_STATUSES.map((s) => ({
+              value: s,
+              label: L.paymentStatus[s],
+              description: t(`billing.payStatusDesc.${s}`),
+            })),
+          ]}
+        />
+      </Toolbar>
       <DataTable
         rows={q.data?.items}
-        loading={q.isLoading || q.isPlaceholderData}
+        loading={q.isLoading}
         refreshing={q.isFetching}
         rowKey={(p) => p.id}
         empty={<Empty title={t('billing.noPayments')} />}
         columns={[
-          { key: 'no', header: t('billing.paymentNo'), mobile: 'title', cell: (p) => <span className="font-mono text-xs text-fg">{p.no}</span> },
-          { key: 'gateway', header: t('billing.method'), cell: (p) => <span className="text-fg-2">{p.methodName}</span> },
-          { key: 'amount', header: t('common.amount'), cell: (p) => <span className="tabular font-medium">{formatMoney(p.amount, currency)}</span> },
-          { key: 'pay', header: t('billing.payAmountCol'), cell: (p) => <span className="tabular text-fg-2">{p.payAmount} {p.currency.toUpperCase()}</span> },
+          {
+            key: 'no',
+            header: t('billing.paymentNo'),
+            mobile: 'title',
+            cell: (p) => (
+              <span className="inline-flex items-center gap-1 font-mono text-xs text-fg">
+                {p.no}
+                <CopyButton value={p.no} />
+              </span>
+            ),
+          },
+          {
+            key: 'gateway',
+            header: t('billing.method'),
+            cell: (p) => (
+              <div className="leading-tight">
+                <div className="text-fg-2">{p.methodName}</div>
+                {p.channelName && p.channelName !== p.methodName && <div className="text-xs text-fg-3">{p.channelName}</div>}
+              </div>
+            ),
+          },
+          { key: 'amount', header: t('common.amount'), cell: (p) => <span className="tabular font-medium text-fg">{formatMoney(p.amount, currency)}</span> },
+          {
+            key: 'pay',
+            header: t('billing.payAmountCol'),
+            cell: (p) => (
+              <div className="tabular leading-tight text-fg-2">
+                <div>{p.payAmount} {p.currency.toUpperCase()}</div>
+                {Number(p.fee) > 0 && <div className="text-xs text-fg-3">{t('billingAdmin.fee')} {formatMoney(p.fee, currency)}</div>}
+              </div>
+            ),
+          },
           { key: 'status', header: t('common.status'), cell: (p) => <PaymentStatusBadge status={p.status} /> },
           { key: 'time', header: t('common.time'), cell: (p) => <span className="tabular text-xs text-fg-2">{formatDate(p.createdAt)}</span> },
         ]}
@@ -546,24 +737,32 @@ export default function Billing() {
   const [tab, setTab] = useState<'logs' | 'orders' | 'payments'>(params.get('payment') ? 'payments' : 'logs');
   const [redeemOpen, setRedeemOpen] = useState(false);
   const methods = useQuery({ queryKey: ['payment-options'], queryFn: () => api.get<PayOptionsDTO>('/payments/options'), staleTime: 60_000 });
-  const summary = useQuery({ queryKey: ['billing-summary'], queryFn: () => api.get<BillingSummary>('/billing/summary') });
+  const summary = useQuery({ queryKey: ['billing-summary'], queryFn: () => api.get<BillingSummaryDTO>('/billing/summary') });
   const paymentNo = params.get('payment');
   const topUpOpen = params.get('topup') === '1';
+  const topUpAmount = params.get('amount');
+
   const setTopUp = (o: boolean) => {
     const next = new URLSearchParams(params);
     if (o) next.set('topup', '1');
-    else next.delete('topup');
+    else {
+      next.delete('topup');
+      next.delete('amount');
+    }
     setParams(next, { replace: true });
   };
   const s = summary.data;
 
   return (
-    <>
+    <div className="space-y-4">
       <PageHeader
         title={t('nav.billing')}
         description={methods.data?.enabled ? t('billing.balanceHint') : t('billing.balanceHintOffline')}
         actions={
           <>
+            <LinkButton to="/console/invoices" icon={<ReceiptText />}>
+              {t('invoice.title')}
+            </LinkButton>
             <Button icon={<Gift />} onClick={() => setRedeemOpen(true)}>
               {t('billing.redeem')}
             </Button>
@@ -573,6 +772,7 @@ export default function Billing() {
           </>
         }
       />
+
       {paymentNo && (
         <PaymentResult
           no={paymentNo}
@@ -585,29 +785,50 @@ export default function Billing() {
           }}
         />
       )}
+
+      {s && s.pendingInvoicesCount > 0 && (
+        <Alert
+          tone="warning"
+          title={t('billing.pendingInvoicesTitle', { n: s.pendingInvoicesCount, amount: formatMoney(s.pendingInvoicesAmount, currency) })}
+          action={
+            <LinkButton size="sm" to="/console/invoices?status=PENDING">
+              {t('billing.viewPendingInvoices')}
+            </LinkButton>
+          }
+        >
+          {t('billing.pendingInvoicesDesc')}
+        </Alert>
+      )}
+
       <StatStrip>
         <Stat icon={<Wallet />} label={t('shell.balance')} value={formatMoney(me?.balance ?? 0, currency)} hint={t('billing.activeInstances', { n: s?.activeInstances ?? 0 })} />
         <Stat icon={<HandCoins />} label={t('billing.totalRecharge')} value={formatMoney(s?.totalRecharge ?? 0, currency)} hint={t('billing.monthRechargeHint', { amount: formatMoney(s?.monthRecharge ?? 0, currency) })} />
         <Stat icon={<Receipt />} label={t('billing.totalSpend')} value={formatMoney(s?.totalSpend ?? 0, currency)} />
         <Stat icon={<CalendarDays />} label={t('dash.monthSpend')} value={formatMoney(s?.monthSpend ?? 0, currency)} />
       </StatStrip>
-      <TabBar
-        value={tab}
-        onChange={setTab}
-        className="mt-4 mb-4"
-        items={[
-          { value: 'logs', label: t('billing.tabLogs') },
-          { value: 'orders', label: t('billing.tabOrders') },
-          { value: 'payments', label: t('billing.tabPayments') },
-        ]}
-      />
-      <Card key={tab} className="panel-enter">
-        {tab === 'logs' && <Logs />}
-        {tab === 'orders' && <Orders />}
-        {tab === 'payments' && <Payments />}
+
+      <Card className="overflow-hidden">
+        <div className="border-b border-line px-4 pt-2.5 sm:px-5">
+          <TabBar
+            value={tab}
+            onChange={setTab}
+            className="border-b-0"
+            items={[
+              { value: 'logs', label: t('billing.tabLogs') },
+              { value: 'orders', label: t('billing.tabOrders') },
+              { value: 'payments', label: t('billing.tabPayments') },
+            ]}
+          />
+        </div>
+        <div key={tab} className="panel-enter">
+          {tab === 'logs' && <Logs />}
+          {tab === 'orders' && <Orders />}
+          {tab === 'payments' && <Payments />}
+        </div>
       </Card>
-      <TopUpDialog open={topUpOpen} onOpenChange={setTopUp} payment={methods.data} />
+
+      <TopUpDialog open={topUpOpen} onOpenChange={setTopUp} payment={methods.data} initialAmount={topUpAmount} />
       <RedeemDialog open={redeemOpen} onOpenChange={setRedeemOpen} />
-    </>
+    </div>
   );
 }

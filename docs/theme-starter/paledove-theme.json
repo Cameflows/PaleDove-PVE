@@ -1,0 +1,96 @@
+{
+  "name": {
+    "zh-CN": "Aurora 极光商城示例主题",
+    "en": "Aurora Storefront Starter"
+  },
+  "short": "AuroraStarter",
+  "description": {
+    "zh-CN": "官方示例主题脚手架：含自定义首页商城、登录注册与找回密码页、动态配置表单、多语言及明暗切换。",
+    "en": "Official starter theme featuring custom storefront, sign-in/sign-up pages, managed settings, dark mode, and i18n."
+  },
+  "version": "1.1.0",
+  "author": "PaleDove Community",
+  "url": "https://github.com/paledove",
+  "preview": "preview.svg",
+  "areas": ["public", "auth"],
+  "configuration": {
+    "type": "managed",
+    "name": {
+      "zh-CN": "极光主题设置",
+      "en": "Aurora Settings"
+    },
+    "icon": "/themes/AuroraStarter/preview.svg",
+    "data": [
+      {
+        "type": "title",
+        "name": { "zh-CN": "首屏与认证页", "en": "Hero & Auth Pages" }
+      },
+      {
+        "key": "heroHeadline",
+        "name": { "zh-CN": "首屏主标题", "en": "Hero Headline" },
+        "type": "string",
+        "default": "弹性、纯净的全球云计算节点",
+        "required": true,
+        "help": { "zh-CN": "展示在首页首屏中央的主标题文案", "en": "Main headline displayed on the landing hero" }
+      },
+      {
+        "key": "heroSubtitle",
+        "name": { "zh-CN": "首屏副标题", "en": "Hero Subtitle" },
+        "type": "string",
+        "default": "基于 Incus 虚拟化架构，秒级交付 LXC 容器与独立 IPv4 KVM 云服务器。"
+      },
+      {
+        "key": "authHeadline",
+        "name": { "zh-CN": "登录注册欢迎语", "en": "Auth Welcome Headline" },
+        "type": "string",
+        "default": "登录或创建您的云端账户",
+        "help": { "zh-CN": "展示在自定义登录与注册卡片副标题位置", "en": "Subtitle displayed on custom sign-in and sign-up pages" }
+      },
+      {
+        "key": "accentColor",
+        "name": { "zh-CN": "品牌强调色", "en": "Accent Color" },
+        "type": "color",
+        "default": "#2563eb"
+      },
+      {
+        "key": "cardColumns",
+        "name": { "zh-CN": "套餐卡片列数", "en": "Plan Card Columns" },
+        "type": "select",
+        "options": "2,3,4",
+        "default": "3"
+      },
+      {
+        "key": "showSoldOut",
+        "name": { "zh-CN": "显示已售罄套餐", "en": "Show Sold-Out Plans" },
+        "type": "switch",
+        "default": true
+      },
+      {
+        "type": "title",
+        "name": { "zh-CN": "目录筛选与横幅", "en": "Catalog & Banner" }
+      },
+      {
+        "type": "textbox",
+        "name": "<strong>说明：</strong>留空时默认展示全部在售产品与套餐；勾选指定项后首页「精选推荐」仅展示所选项目。"
+      },
+      {
+        "key": "featuredProducts",
+        "name": { "zh-CN": "限定展示产品线", "en": "Filter Products" },
+        "type": "products",
+        "default": "[]"
+      },
+      {
+        "key": "featuredPlans",
+        "name": { "zh-CN": "首页精选套餐", "en": "Featured Plans" },
+        "type": "plans",
+        "default": "[]"
+      },
+      {
+        "key": "bannerText",
+        "name": { "zh-CN": "顶部通知文案", "en": "Top Notice Text" },
+        "type": "richtext",
+        "default": ""
+      }
+    ]
+  }
+}

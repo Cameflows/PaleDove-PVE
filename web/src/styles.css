@@ -607,6 +607,98 @@
   transition: translate 280ms var(--ease-smooth);
 }
 
+/* ───────── 账单生成与跳转过渡动画 ───────── */
+@keyframes invoice-backdrop-in {
+  from {
+    opacity: 0;
+  }
+}
+@keyframes invoice-backdrop-out {
+  to {
+    opacity: 0;
+  }
+}
+.invoice-backdrop-in {
+  animation: invoice-backdrop-in 240ms var(--ease-smooth) backwards;
+}
+.invoice-backdrop-out {
+  animation: invoice-backdrop-out 300ms var(--ease-smooth) forwards;
+}
+
+@keyframes invoice-card-in {
+  from {
+    opacity: 0;
+    transform: translateY(10px) scale(0.975);
+  }
+}
+@keyframes invoice-card-out {
+  to {
+    opacity: 0;
+    transform: translateY(-8px) scale(0.985);
+  }
+}
+.invoice-card-in {
+  animation: invoice-card-in 280ms var(--ease-smooth) backwards;
+}
+.invoice-card-out {
+  animation: invoice-card-out 260ms var(--ease-smooth) forwards;
+}
+
+@keyframes invoice-check-pop {
+  from {
+    opacity: 0.25;
+    transform: scale(0.76);
+  }
+}
+.invoice-check-pop {
+  animation: invoice-check-pop 360ms var(--ease-spring) backwards;
+}
+@keyframes invoice-check-stroke {
+  from {
+    stroke-dashoffset: 1;
+  }
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+.invoice-check-stroke {
+  stroke-dasharray: 1;
+  animation: invoice-check-stroke 320ms var(--ease-smooth) 60ms backwards;
+}
+
+@keyframes invoice-progress-creating {
+  from {
+    transform: scaleX(0.06);
+  }
+  to {
+    transform: scaleX(0.62);
+  }
+}
+.invoice-progress-creating {
+  animation: invoice-progress-creating 2.4s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+@keyframes invoice-progress-ready {
+  from {
+    transform: var(--invoice-progress-start, scaleX(0.55));
+  }
+  to {
+    transform: scaleX(1);
+  }
+}
+.invoice-progress-ready {
+  animation: invoice-progress-ready 520ms var(--ease-smooth) forwards;
+}
+
+@keyframes invoice-stage-in {
+  from {
+    opacity: 0;
+    transform: translateY(12px);
+  }
+}
+.invoice-reveal-item {
+  animation: invoice-stage-in 440ms var(--ease-smooth) var(--reveal-delay, 0ms) backwards;
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   ::before,

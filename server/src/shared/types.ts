@@ -127,6 +127,16 @@ export interface PublicConfigDTO {
   marketEnabled: boolean;
   nightMarketEnabled: boolean;
   popups: import('./popups').PublicPopupsDTO;
+  /** 当前启用的主题标识（内置主题为 default）及动态配置 */
+  theme: string;
+  themeAreas: import('./themes').ThemeArea[];
+  themeRoutes: string[];
+  themeExcludeRoutes: string[];
+  themeSettings: Record<string, unknown>;
+  /** 兼容下划线风格的动态配置字段读取 */
+  theme_settings: Record<string, unknown>;
+  customTitle: string;
+  customDescription: string;
   /** 成交手续费比例（%）与挂牌时实例至少要剩余的天数，出售时预估到账金额用 */
   marketFeeRate: number;
   marketMinDays: number;
@@ -624,6 +634,12 @@ export interface InvoiceDTO {
   instanceId: number | null;
   instance: { hostname: string; type: InstanceType } | null;
   plan: { name: string; product: string } | null;
+  /** 续费期数（仅续费账单） */
+  periods?: number | null;
+  /** 计费周期（新购 / 续费账单） */
+  cycle?: BillingCycle | null;
+  /** 支付完成后关联的消费订单号 */
+  orderNo?: string | null;
   /** 仅包含购买配置，不包含密码、公钥或内部下单参数 */
   purchaseConfig: InvoicePurchaseConfigDTO | null;
   nightMarket?: { name: string; quality: import('./night-market').NightQuality; discountPercent: number; discountMode?: import('./night-market').NightDiscountMode; periodId: number } | null;
@@ -633,8 +649,28 @@ export interface InvoiceDTO {
   updatedAt: DateString;
 }
 
+export interface UserInvoicesDTO extends Paginated<InvoiceDTO> {
+  summary?: {
+    pendingCount: number;
+    pendingAmount: Money;
+    paidCount: number;
+    paidAmount: Money;
+  };
+}
+
+export interface BillingSummaryDTO {
+  balance: Money;
+  monthSpend: Money;
+  totalSpend: Money;
+  monthRecharge: Money;
+  totalRecharge: Money;
+  activeInstances: number;
+  pendingInvoicesCount: number;
+  pendingInvoicesAmount: Money;
+}
+
 export interface AdminInvoiceDTO extends InvoiceDTO {
-  user: { id: number; username: string; email: string };
+  user: { id: number; username: string; email: string; balance?: Money };
 }
 
 export interface AdminInvoicesDTO extends Paginated<AdminInvoiceDTO> {
@@ -1147,9 +1183,18 @@ export interface PaymentDTO {
   payAmount: Money;
   currency: string;
   status: PaymentStatus;
+  externalId?: string | null;
   paidAt: DateString | null;
   createdAt: DateString;
   user?: { id: number; username: string };
+}
+
+export interface AdminPaymentsDTO extends Paginated<PaymentDTO> {
+  paidAmount: Money;
+  feeAmount: Money;
+  paidCount: number;
+  pendingCount: number;
+  pendingAmount: Money;
 }
 
 // ───────── 账号安全 ─────────
@@ -1571,6 +1616,12 @@ export interface AdminBillingOverviewDTO {
     /** 7 天内即将到期（尚未到期） */
     expiringSoon: number;
   };
+  /** 待支付账单汇总（未过期） */
+  pendingInvoices: AmountCount;
+  /** 待支付在线充值订单汇总 */
+  pendingPayments: AmountCount;
+  /** 近 30 天（截至统计时间）每日净服务收入、充值入账与支付订单数 */
+  dailyTrend: Array<{ date: string; income: number; recharge: number; orders: number }>;
 }
 
 /** 充值（在线充值 / 兑换码 / 人工增加）与扣费（服务消费 / 退费 / 市场交易 / 人工扣减） */

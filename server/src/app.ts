@@ -12,7 +12,7 @@ import { IncusError } from './incus/types.ts';
 import { AppError } from './lib/errors.ts';
 import { CompactLogController, createLoggerOptions, registerRequestLogging } from './lib/logger.ts';
 import { isMessageKey, runWithLocale, t } from './i18n/index.ts';
-import { DEFAULT_LOCALE, normalizeLocale } from './shared/index.ts';
+import { DEFAULT_LOCALE, normalizeLocale, THEME_BUILTIN_COOKIE, themeCoversPath } from './shared/index.ts';
 import { Prisma } from './lib/prisma.ts';
 import { redis } from './lib/redis.ts';
 import sessionPlugin from './plugins/session.ts';
@@ -31,7 +31,9 @@ import adminNodeOpsRoutes from './routes/admin/node-ops.ts';
 import adminSecurityRoutes from './routes/admin/security.ts';
 import adminSiteRoutes from './routes/admin/sites.ts';
 import adminSystemRoutes from './routes/admin/system.ts';
+import adminThemeRoutes, { publicThemeRoutes } from './routes/admin/themes.ts';
 import adminUserRoutes from './routes/admin/users.ts';
+import { getActiveThemeRuntime, renderEntryHtml, resolveSafeStaticFile, resolveThemeStaticRoot } from './services/themes.ts';
 import agentRoutes from './routes/agent.ts';
 import authRoutes from './routes/auth.ts';
 import instanceRoutes, { instanceDetailRoutes } from './routes/instances.ts';
@@ -156,32 +158,123 @@ export async function buildApp(): Promise<FastifyInstance> {
   await app.register(adminInstanceRoutes);
   await app.register(adminUserRoutes);
   await app.register(adminSystemRoutes);
+  await app.register(adminThemeRoutes);
+  await app.register(publicThemeRoutes);
   await app.register(adminSecurityRoutes);
   await app.register(adminRealnameRoutes);
 
-  // 托管前端构建产物（单页应用，未匹配的非 API 路径回退到 index.html）
+  // 注册 sendFile 能力（不自动挂载 /* 通配路由，由下方主题与内置前端统一按区域分发）
+  await app.register(fastifyStatic, { serve: false, dotfiles: 'deny', index: false });
+
+  // 映射 /themes/:short/* 到对应主题解压根目录（供预览图、配置图标及主题静态资源访问）
+  app.get('/themes/:short/*', async (req, reply) => {
+    const { short, '*': subPath } = req.params as { short: string; '*': string };
+    const disk = await resolveThemeStaticRoot(short);
+    if (!disk) return reply.status(404).type('text/plain').send('Not Found');
+    const hit = await resolveSafeStaticFile(disk.dir, subPath);
+    if (!hit) return reply.status(404).type('text/plain').send('Not Found');
+    return reply
+      .header('x-frame-options', 'SAMEORIGIN')
+      .header('content-security-policy', "frame-ancestors 'self'")
+      .header('cache-control', hit.immutable ? 'public, max-age=31536000, immutable' : 'public, max-age=300')
+      .type(hit.mimeType)
+      .sendFile(hit.relPath, disk.dir);
+  });
+
+  // 紧急回退入口：当自定义主题接管了 /admin 但存在前端故障时，访问 /__builtin/admin/themes 可强制进入内置后台
+  const enterBuiltinUi = async (req: { params: unknown }, reply: import('fastify').FastifyReply) => {
+    const rawRest = ((req.params as { '*'?: string })['*'] ?? '').replace(/^\/+/, '');
+    const target = `/${rawRest || 'admin/themes'}`.replace(/\/{2,}/g, '/');
+    reply.setCookie(THEME_BUILTIN_COOKIE, '1', {
+      path: '/',
+      httpOnly: false,
+      sameSite: 'lax',
+      maxAge: 3600,
+      secure: config.cookieSecure,
+    });
+    return reply.redirect(target.startsWith('//') ? '/admin/themes' : target);
+  };
+  app.get('/__builtin', enterBuiltinUi);
+  app.get('/__builtin/*', enterBuiltinUi);
+
+  // 托管自定义主题与内置前端构建产物（按主题声明的接管区域分发，并对 index.html 执行标题/描述/头尾注入）
   const webDist = config.webDist;
-  if (webDist && existsSync(resolve(webDist, 'index.html'))) {
-    // 带哈希的静态资源可长期缓存；index.html 始终不缓存，保证发布后立即生效
-    await app.register(fastifyStatic, {
-      root: webDist,
-      setHeaders: (res, filePath) => {
-        res.header('cache-control', filePath.includes('/static/') ? 'public, max-age=31536000, immutable' : 'no-cache');
-      },
-    });
-    app.setNotFoundHandler((req, reply) => {
-      const path = req.url.split('?')[0];
-      if (path.startsWith('/api/') || req.method !== 'GET') {
-        return reply.status(404).send({ error: 'NOT_FOUND', message: t('err.routeNotFound') });
-      }
-      // 带扩展名的路径视为静态资源，不存在时返回 404 而不是页面
-      if (/\.[a-z0-9]+$/i.test(path)) return reply.status(404).type('text/plain').send('Not Found');
-      return reply.header('cache-control', 'no-cache').sendFile('index.html');
-    });
+  const hasWebDist = () => !!(webDist && existsSync(resolve(webDist, 'index.html')));
+  if (hasWebDist()) {
     app.log.debug({ scope: 'WEB', directory: webDist }, '前端静态资源已就绪');
-  } else {
-    app.setNotFoundHandler((_req, reply) => reply.status(404).send({ error: 'NOT_FOUND', message: t('err.routeNotFound') }));
   }
+
+  app.setNotFoundHandler(async (req, reply) => {
+    const qIndex = req.url.indexOf('?');
+    const pathname = qIndex >= 0 ? req.url.slice(0, qIndex) : req.url;
+    const search = qIndex >= 0 ? req.url.slice(qIndex + 1) : '';
+
+    if (pathname === '/api' || pathname.startsWith('/api/') || (req.method !== 'GET' && req.method !== 'HEAD')) {
+      return reply.status(404).send({ error: 'NOT_FOUND', message: t('err.routeNotFound') });
+    }
+    if (pathname === '/themes' || pathname.startsWith('/themes/')) {
+      return reply.status(404).type('text/plain').send('Not Found');
+    }
+
+    let builtinBypass = req.cookies[THEME_BUILTIN_COOKIE] === '1';
+    if (search.includes('__builtin=')) {
+      const builtinParam = new URLSearchParams(search).get('__builtin');
+      if (builtinParam === '1') {
+        builtinBypass = true;
+        reply.setCookie(THEME_BUILTIN_COOKIE, '1', { path: '/', httpOnly: false, sameSite: 'lax', maxAge: 3600, secure: config.cookieSecure });
+      } else if (builtinParam === '0') {
+        builtinBypass = false;
+        reply.clearCookie(THEME_BUILTIN_COOKIE, { path: '/', httpOnly: false, sameSite: 'lax', secure: config.cookieSecure });
+      }
+    }
+
+    const runtime = await getActiveThemeRuntime();
+    const themeDist = !builtinBypass && runtime.disk ? resolve(runtime.disk.dir, 'dist') : null;
+    const builtinReady = hasWebDist();
+
+    // 带扩展名的请求按静态资源解析（排除直接访问 /index.html，确保模板替换生效）
+    if (/\.[a-z0-9]+$/i.test(pathname) && pathname.toLowerCase() !== '/index.html') {
+      const roots: string[] = [];
+      let preferBuiltin = false;
+      if (themeDist && builtinReady && req.headers.referer) {
+        try {
+          const refPath = new URL(req.headers.referer).pathname;
+          preferBuiltin = !themeCoversPath(refPath, runtime.areas, runtime.routes, runtime.excludeRoutes);
+        } catch {
+          preferBuiltin = false;
+        }
+      }
+      if (preferBuiltin) {
+        if (builtinReady && webDist) roots.push(webDist);
+        if (themeDist) roots.push(themeDist);
+      } else {
+        if (themeDist) roots.push(themeDist);
+        if (builtinReady && webDist) roots.push(webDist);
+      }
+      for (const rootDir of roots) {
+        const hit = await resolveSafeStaticFile(rootDir, pathname);
+        if (hit) {
+          return reply
+            .header('cache-control', hit.immutable ? 'public, max-age=31536000, immutable' : 'no-cache')
+            .type(hit.mimeType)
+            .sendFile(hit.relPath, rootDir);
+        }
+      }
+      return reply.status(404).type('text/plain').send('Not Found');
+    }
+
+    // 页面导航路由：按主题接管范围决定返回主题 dist/index.html 还是系统内置 index.html
+    const useCustomTheme = !!themeDist && themeCoversPath(pathname, runtime.areas, runtime.routes, runtime.excludeRoutes);
+    if (useCustomTheme && themeDist) {
+      const html = await renderEntryHtml(resolve(themeDist, 'index.html'));
+      return reply.header('cache-control', 'no-cache').type('text/html; charset=utf-8').send(html);
+    }
+    if (builtinReady && webDist) {
+      const html = await renderEntryHtml(resolve(webDist, 'index.html'));
+      return reply.header('cache-control', 'no-cache').type('text/html; charset=utf-8').send(html);
+    }
+    return reply.status(404).send({ error: 'NOT_FOUND', message: t('err.routeNotFound') });
+  });
 
   return app;
 }

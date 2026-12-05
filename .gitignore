@@ -1,6 +1,8 @@
 node_modules/
 .workbuddy/
 dist/
+!docs/theme-starter/dist/
+docs/theme-starter/*.zip
 .env
 .env.local
 .env.*

@@ -2,7 +2,7 @@ import { useMutation, useQueryClient } from '@tanstack/react-query';
 import { ArrowUpRight, Camera, Cpu, Globe, KeyRound, Network } from 'lucide-react';
 import { useEffect, useMemo, useState, type FormEvent } from 'react';
 import { Link, Navigate, useNavigate, useSearchParams } from 'react-router';
-import { emailDomainAllowed, emailDomainOf, loginLanding, type LoginResultDTO, type MeDTO, type RegisterResultDTO } from '../../shared/index';
+import { emailDomainAllowed, emailDomainOf, loginLanding, type LoginResultDTO, type MeDTO, type PublicConfigDTO, type RegisterResultDTO } from '../../shared/index';
 import { AuthShell } from '@/components/landing/AuthShell';
 import { oauthIcon } from '@/components/oauth-icon';
 import { Button } from '@/components/ui/button';
@@ -16,6 +16,7 @@ import { loginWithPasskey, passkeyError, passkeySupported } from '@/lib/passkey'
 import { VerificationNotice } from './VerifyEmail';
 import { storedAff } from '@/lib/aff';
 import { useMe, usePublicConfig } from '@/lib/queries';
+import { handoffToThemeIfNeeded, ThemeAwareRedirect } from '@/lib/theme-handoff';
 import { toast } from '@/lib/toast';
 
 type Mode = 'login' | 'register';
@@ -104,10 +105,16 @@ export default function LoginPage({ mode = 'login' }: { mode?: Mode }) {
   };
 
   const onAuthed = (user: MeDTO, registered = false) => {
+    const currentSite = cfg ?? qc.getQueryData<PublicConfigDTO>(['public-config']);
+    const target = landing(user, params.get('redirect') ?? params.get('next'));
+    if (handoffToThemeIfNeeded(target, { replace: true, site: currentSite })) {
+      return;
+    }
     qc.clear();
+    if (currentSite) qc.setQueryData(['public-config'], currentSite);
     qc.setQueryData(['me'], user);
     toast.success(registered ? t('login.registeredToast') : t('login.signedInToast'), t('login.welcome', { name: user.name || user.username }));
-    navigate(landing(user, params.get('redirect') ?? params.get('next')), { replace: true });
+    navigate(target, { replace: true });
   };
 
   const login = useMutation({
@@ -152,7 +159,7 @@ export default function LoginPage({ mode = 'login' }: { mode?: Mode }) {
   });
 
   if (isLoading) return <FullPageLoading />;
-  if (me) return <Navigate to={landing(me, params.get('redirect'))} replace />;
+  if (me) return <ThemeAwareRedirect to={landing(me, params.get('redirect'))} replace />;
   // 旧链接 /login?mode=register 跳到注册页
   if (mode === 'login' && params.get('mode') === 'register') {
     const next = new URLSearchParams(params);

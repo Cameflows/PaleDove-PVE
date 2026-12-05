@@ -236,4 +236,5 @@ export const common: Record<keyof typeof zh, string> = {
   'nav.market': 'Marketplace',
   'nav.marketMine': 'My listings',
   'nav.admin.market': 'Marketplace',
+  'nav.admin.themes': 'Themes',
 };

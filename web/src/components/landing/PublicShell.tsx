@@ -144,7 +144,7 @@ export function PublicHeader({ active }: { active: string }) {
   const consoleLabel = me?.role === 'ADMIN' ? t('shell.adminConsole') : t('home.nav.console');
   const item = (on: boolean) => cn('rounded-[8px] px-3 py-2 text-sm transition-colors', on ? 'bg-surface-3 font-medium text-fg' : 'text-fg-2 hover:bg-surface-3/70 hover:text-fg');
   return (
-    <header className="fixed inset-x-0 top-0 z-40 px-3 pt-3 sm:px-4">
+    <header className="pd-navbar fixed inset-x-0 top-0 z-40 px-3 pt-3 sm:px-4">
       <div
         className={cn(
           'mx-auto flex h-14 items-center gap-1 rounded-[12px] border px-3 transition-[max-width,background-color,border-color,box-shadow] duration-300 sm:px-4',
@@ -238,7 +238,7 @@ export function PublicFooter({ wide = false }: { wide?: boolean }) {
   const isAdmin = me?.role === 'ADMIN';
   const consoleHref = me ? (isAdmin ? '/admin' : '/console/dashboard') : null;
   return (
-    <footer className="border-t border-line bg-surface-2/40">
+    <footer className="pd-footer border-t border-line bg-surface-2/40">
       <div className={cn('mx-auto grid gap-10 px-4 py-14 sm:px-6 md:grid-cols-[1.7fr_1fr_1fr_1fr]', wide ? 'max-w-[92rem]' : 'max-w-7xl')}>
         <div>
           <Logo name={siteName} />
@@ -271,10 +271,10 @@ export function PublicFooter({ wide = false }: { wide?: boolean }) {
 /** 公开页（交易市场等）的整体布局：悬浮导航 + 内容 + 页脚 */
 export function PublicLayout({ active }: { active: string }) {
   return (
-    <div className="flex min-h-dvh flex-col overflow-x-clip bg-bg">
+    <div className={cn('pd-layout pd-public-layout flex min-h-dvh flex-col overflow-x-clip bg-bg', `pd-page-${active}`)}>
       <PublicHeader active={active} />
       {/* 左右边距与顶栏一致，页面内容与 Logo 左边缘对齐 */}
-      <main className="flex-1 px-3 pt-24 pb-16 sm:px-4 sm:pt-28">
+      <main className="pd-main flex-1 px-3 pt-24 pb-16 sm:px-4 sm:pt-28">
         <div className="mx-auto max-w-[92rem] px-3 sm:px-4">
           <PageTransition><Outlet /></PageTransition>
         </div>

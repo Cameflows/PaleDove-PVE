@@ -54,6 +54,20 @@ const optionalIpv6 = z
 
 const HOSTNAME = /^(?=.{1,253}$)([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)*[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$/;
 
+/** 校验宿主机连接地址：接受合法 IPv4 / IPv6、mock:// 演示地址或末级标签非纯数字的合法域名（避免如 123.26.351.21 的非法 IPv4 绕过域名正则） */
+function isValidNodeAddress(v: string): boolean {
+  if (isIP(v) !== 0 || /^mock:\/\/\w+$/.test(v)) return true;
+  if (!HOSTNAME.test(v)) return false;
+  const lastLabel = v.split('.').pop() ?? '';
+  if (/^\d+$/.test(lastLabel)) return false;
+  try {
+    new URL(buildEndpoint(v, 8443));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function validateIpv6Allocation(node: { ipv6Subnet?: string; ipv6PrefixLength?: number }) {
   if (node.ipv6Subnet && (node.ipv6PrefixLength ?? 128) <= parseIpv6Cidr(node.ipv6Subnet).prefix) throw badRequest(t('node.ipv6PrefixInvalid'));
 }
@@ -66,7 +80,7 @@ const hostFields = {
   address: z
     .string()
     .trim()
-    .refine((v) => isIP(v) !== 0 || HOSTNAME.test(v) || /^mock:\/\/\w+$/.test(v), m('v.address')),
+    .refine(isValidNodeAddress, m('v.address')),
   apiPort: z.number().int().min(1).max(65535).default(8443),
   country: z
     .string()

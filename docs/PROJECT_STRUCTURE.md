@@ -37,6 +37,7 @@ idcpanel/
 | `server/test/` | 服务端测试，集成测试使用临时数据库 |
 | `server/templates/` | Incus、Caddy、Agent 的运行时安装模板，每次下载重新读取，生产部署必须包含 |
 | `web/src/pages/` | 按公开页面、用户后台、管理后台和共享业务划分的页面 |
+| `docs/THEME_DEV.md`、`docs/theme-starter/` | 自定义主题开发指南与可直接打包上传的示例主题脚手架 |
 | `web/src/components/` | 公共 UI、图表和跨页面复用的业务组件 |
 | `web/src/layouts/` | 控制台布局、侧边栏、通知、任务与快捷搜索入口 |
 | `web/src/lib/`、`hooks/` | API、路由加载、格式化工具与 hooks |
@@ -59,6 +60,7 @@ web/src/pages/
     billing/              费用中心、账单列表与独立账单详情页
   admin/                  管理员后台
     Documents.tsx         文档设置、分类管理与注册确认
+    themes/               自定义主题上传、接管范围配置、动态表单与全局注入
     nodes/                宿主机与节点管理
     instances/            实例管理
     catalog/              产品、套餐与镜像
@@ -106,6 +108,7 @@ web/src/pages/
 | `server/data/dev.db` | 默认本地 SQLite 数据库，实际位置由 `DATABASE_URL` 决定 |
 | `server/data/memory-redis.json` | 本地内存 Redis 的持久化数据 |
 | `server/data/uploads/` | 默认工单附件目录，可通过 `UPLOAD_DIR` 配置 |
+| `server/data/themes/` | 默认自定义主题解压目录，可通过 `THEME_DIR` 配置 |
 | `server/data/backups/` | 历史数据库快照，与当前运行数据分开存放；不会自动恢复 |
 | `server/certs/incus/` | 开发者自行部署的 Incus 客户端证书与私钥，目录约定见其中的 README |
 

@@ -15,35 +15,37 @@ describe('market ping verdict', () => {
   const allTimeouts = () => results(PING_TARGETS.map(t => t.province));
   const controls = () => MARKET_PING_CONTROLS.map(t => ({ id: t.id, latency: 30, loss: 0, targetIp: t.host }));
   const verification = () => ({ results: allTimeouts(), controls: controls(), confirmationControls: controls() });
-  it('never labels partial failures or historical unverified timeouts as blocked', () => {
+  it('treats any mainland reply as NORMAL and unverified full timeouts as UNKNOWN', () => {
     expect(marketPingVerdict(results())).toMatchObject({ verdict: 'NORMAL', reachable: 93, total: 93, failedProvinces: [] });
-    expect(marketPingVerdict(results(['北京', '上海'])).verdict).toBe('PARTIAL');
-    expect(marketPingVerdict(results(['北京', '上海', '广东', '江苏', '浙江'])).verdict).toBe('PARTIAL');
-    expect(marketPingVerdict(results(['北京', '上海', '广东', '江苏', '浙江', '四川'])).verdict).toBe('PARTIAL');
+    expect(marketPingVerdict(results(['北京', '上海'])).verdict).toBe('NORMAL');
+    expect(marketPingVerdict(results(['北京', '上海', '广东', '江苏', '浙江'])).verdict).toBe('NORMAL');
+    expect(marketPingVerdict(results(['北京', '上海', '广东', '江苏', '浙江', '四川'])).verdict).toBe('NORMAL');
     const oneIsp = PING_TARGETS.map((t) => ({ id: t.id, latency: t.isp === 'CM' ? null : 100, loss: t.isp === 'CM' ? 100 : 0 }));
-    expect(marketPingVerdict(oneIsp)).toMatchObject({ verdict: 'PARTIAL', reachable: 62, failedProvinces: [] });
+    expect(marketPingVerdict(oneIsp)).toMatchObject({ verdict: 'NORMAL', reachable: 62, failedProvinces: [] });
     expect(marketPingVerdict(allTimeouts()).verdict).toBe('UNKNOWN');
     expect(marketPingVerdict([]).verdict).toBe('UNKNOWN');
     expect(marketPingVerdict([{ id: 'unknown', latency: null, loss: 100 }]).verdict).toBe('UNKNOWN');
   });
-  it('never infers all-protocol blocking from repeated ICMP failures with working international controls', () => {
-    expect(marketPingVerdict(allTimeouts(), PING_TARGETS, verification()).verdict).toBe('UNKNOWN');
+  it('marks repeated full mainland timeouts with stable international controls as ABNORMAL and domestic+overseas timeouts as UNKNOWN', () => {
+    expect(marketPingVerdict(allTimeouts(), PING_TARGETS, verification()).verdict).toBe('ABNORMAL');
     expect(marketPingVerdict(allTimeouts(), PING_TARGETS, { ...verification(), results: results() })).toMatchObject({ verdict: 'NORMAL', reachable: 93, total: 93 });
-    expect(marketPingVerdict(allTimeouts(), PING_TARGETS, { ...verification(), results: [results()[0]] })).toMatchObject({ verdict: 'PARTIAL', reachable: 1, total: 93 });
+    expect(marketPingVerdict(allTimeouts(), PING_TARGETS, { ...verification(), results: [results()[0]] })).toMatchObject({ verdict: 'NORMAL', reachable: 1, total: 93 });
     expect(marketPingVerdict(allTimeouts().slice(0, -1), PING_TARGETS, verification()).verdict).toBe('UNKNOWN');
     expect(marketPingVerdict(allTimeouts(), PING_TARGETS, { ...verification(), results: allTimeouts().slice(0, -1) }).verdict).toBe('UNKNOWN');
     expect(marketPingVerdict(allTimeouts(), PING_TARGETS, { ...verification(), controls: controls().map(r => ({ ...r, latency: null, loss: 100 })) }).verdict).toBe('UNKNOWN');
     expect(marketPingVerdict(allTimeouts(), PING_TARGETS, { ...verification(), confirmationControls: controls().slice(0, 1) }).verdict).toBe('UNKNOWN');
     expect(marketPingVerdict(allTimeouts(), PING_TARGETS, { ...verification(), controls: controls().slice(0, 2), confirmationControls: controls().slice(1) }).verdict).toBe('UNKNOWN');
-    expect(marketPingVerdict(results(['北京']), PING_TARGETS, verification()).verdict).toBe('PARTIAL');
+    expect(marketPingVerdict(results(['北京']), PING_TARGETS, verification()).verdict).toBe('NORMAL');
   });
-  it('keeps limited coverage, regional replies and malformed ICMP results from proving blocking', () => {
+  it('requires valid mainland coverage and rejects malformed results while allowing non-mainland replies alongside full mainland timeouts', () => {
     for (const targets of [PING_TARGETS.slice(0, 3), PING_TARGETS.filter(t => t.isp === 'CT'), PING_TARGETS.map(t => ({ ...t, province: '香港', isp: null }))]) {
       expect(marketPingVerdict(allTimeouts(), targets, verification()).verdict).toBe('UNKNOWN');
     }
     const targets = [...PING_TARGETS, { ...PING_TARGETS[0], id: 'hk', province: '香港', isp: null }];
     const rows = [...allTimeouts(), { id: 'hk', latency: 20, loss: 0 }];
-    expect(marketPingVerdict(rows, targets, { ...verification(), results: rows }).verdict).toBe('PARTIAL');
+    expect(marketPingVerdict(rows, targets, { ...verification(), results: rows }).verdict).toBe('ABNORMAL');
+    expect(marketPingVerdict(rows, targets).verdict).toBe('UNKNOWN');
+    expect(marketPingVerdict([{ id: 'hk', latency: 20, loss: 0 }], [{ ...PING_TARGETS[0], id: 'hk', province: '香港', isp: null }]).verdict).toBe('NORMAL');
     const malformed = allTimeouts().map((r, i) => i ? r : { ...r, error: 'DNS error' });
     expect(marketPingVerdict(malformed, PING_TARGETS, verification()).verdict).toBe('UNKNOWN');
     expect(marketPingVerdict(allTimeouts().map(r => ({ ...r, targetIp: '198.51.100.1' })), PING_TARGETS, verification()).verdict).toBe('UNKNOWN');
@@ -231,7 +233,7 @@ describe('market listing ping', () => {
     expect(await finish(natNodeId, { id: listingId, method: 'icmp', via: 'local', results: [...results(['西藏']), { id: 'zz-ct', latency: 1, loss: 0 }] })).toBe(true);
     expect(await ping.agentListingJobs(natNodeId)).toEqual([]);
     const detail = (await request('GET', `/api/public/market/${listingId}/ping`, '')).json();
-    expect(detail).toMatchObject({ status: 'DONE', verdict: 'PARTIAL', failedProvinces: 1, reachable: 90, total: 93, method: 'icmp', via: 'local' });
+    expect(detail).toMatchObject({ status: 'DONE', verdict: 'NORMAL', failedProvinces: 1, reachable: 90, total: 93, method: 'icmp', via: 'local' });
     // 拨测完成：公开上架
     expect((await request('GET', '/api/public/market', '')).json().items.find((l: { id: number }) => l.id === listingId)).toMatchObject({ published: true });
     expect(detail.fastest.map((f: { isp: string }) => f.isp)).toEqual(['CT', 'CM', 'CU']);
@@ -259,7 +261,7 @@ describe('market listing ping', () => {
     expect(await finish(ipNodeId, { id: listingId, method: 'icmp', via: 'spoof-l2', results: results(blocked) })).toBe(true);
     expect(await waitFor(async () => (await db.task.count({ where: { instanceId: id, type: 'STOP' } })) === 1)).toBe(true);
     const card = (await request('GET', '/api/public/market', '')).json().items.find((l: { id: number }) => l.id === listingId);
-    expect(card.ping).toMatchObject({ status: 'DONE', verdict: 'PARTIAL', failedProvinces: 6 });
+    expect(card.ping).toMatchObject({ status: 'DONE', verdict: 'NORMAL', failedProvinces: 6 });
     expect((await request('GET', `/api/public/market/${listingId}/ping`, '')).json()).toMatchObject({ ipv4: 'DEDICATED', via: 'spoof-l2' });
     await request('DELETE', `/api/market/listings/${listingId}`, sellerCookie);
   }, 60_000);
@@ -316,12 +318,12 @@ describe('market listing ping', () => {
     expect((await request('GET', `/api/public/market/${again.json().id}/ping`, '')).statusCode).toBe(404);
   }, 60_000);
 
-  it('keeps ICMP-only failures inconclusive and recovers positive second-round replies', async () => {
+  it('marks verified mainland-only timeouts as ABNORMAL, recovers second-round replies, and keeps overseas-also-down UNKNOWN', async () => {
     await agentOnline(natNodeId);
     const allTimeouts = results(PING_TARGETS.map(t => t.province));
     const controls = MARKET_PING_CONTROLS.map(t => ({ id: t.id, latency: 30, loss: 0, targetIp: t.host }));
     const cases: [number, Parameters<typeof finish>[1]['verification'], string][] = [
-      [0, { results: allTimeouts, controls, confirmationControls: controls }, 'UNKNOWN'],
+      [0, { results: allTimeouts, controls, confirmationControls: controls }, 'ABNORMAL'],
       [1, { results: allTimeouts, controls, confirmationControls: [] }, 'UNKNOWN'],
       [2, { results: results(), controls, confirmationControls: controls }, 'NORMAL'],
       [3, undefined, 'UNKNOWN'],
@@ -342,16 +344,21 @@ describe('market listing ping', () => {
     }
   }, 60_000);
 
-  it('re-evaluates historical ICMP snapshots without retaining the old abnormal verdict', () => {
+  it('re-evaluates stored snapshots consistently for verified ABNORMAL and unverified UNKNOWN', () => {
     const allTimeouts = results(PING_TARGETS.map(t => t.province));
     const controls = MARKET_PING_CONTROLS.map(t => ({ id: t.id, latency: 30, loss: 0, targetIp: t.host }));
-    const snapshot = JSON.parse(JSON.stringify({
-      status: 'DONE', requestedAt: new Date().toISOString(), method: 'icmp', via: 'local', verdict: 'ABNORMAL',
+    const verified = JSON.parse(JSON.stringify({
+      status: 'DONE', requestedAt: new Date().toISOString(), method: 'icmp', via: 'local',
       results: allTimeouts, targets: PING_TARGETS,
       verification: { results: allTimeouts, controls, confirmationControls: controls },
     }));
-    expect(ping.pingSummary(snapshot)).toMatchObject({ status: 'DONE', verdict: 'UNKNOWN', reachable: 0, total: 93 });
-    expect(ping.pingDetail(snapshot, 'KVM_IPV4')).toMatchObject({ verdict: 'UNKNOWN', ipv4: 'DEDICATED' });
+    expect(ping.pingSummary(verified)).toMatchObject({ status: 'DONE', verdict: 'ABNORMAL', reachable: 0, total: 93 });
+    expect(ping.pingDetail(verified, 'KVM_IPV4')).toMatchObject({ verdict: 'ABNORMAL', ipv4: 'DEDICATED' });
+    const unverified = JSON.parse(JSON.stringify({
+      status: 'DONE', requestedAt: new Date().toISOString(), method: 'icmp', via: 'local', verdict: 'ABNORMAL',
+      results: allTimeouts, targets: PING_TARGETS,
+    }));
+    expect(ping.pingSummary(unverified)).toMatchObject({ status: 'DONE', verdict: 'UNKNOWN', reachable: 0, total: 93 });
   });
 
   it('rejects TCP fallback, wrong source, incomplete results, DNS failures and contradictory loss reports', async () => {

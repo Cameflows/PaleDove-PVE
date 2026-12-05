@@ -4,6 +4,7 @@ import { decrypt, encrypt } from '../lib/crypto.ts';
 import { errorMessage } from '../lib/errors.ts';
 import { prisma, Prisma, type Image, type Instance, type IpAddress, type Node, type PortMapping, type SuspendReason, type Task } from '../lib/prisma.ts';
 import { refundOnDelete, refundUnprovisioned } from './billing.ts';
+import { cancelInstancePendingInvoices } from './invoices.ts';
 import { syncSitesSafe } from './gateway.ts';
 import { runWithLocale, t } from '../i18n/index.ts';
 import { DEFAULT_LOCALE, normalizeLocale } from '../shared/index.ts';
@@ -315,8 +316,9 @@ const handlers: Record<Task['type'], (ctx: Ctx) => Promise<void>> = {
       await tx.portMapping.deleteMany({ where: { instanceId: inst.id } });
       await tx.siteBinding.deleteMany({ where: { instanceId: inst.id } });
       await tx.snapshot.deleteMany({ where: { instanceId: inst.id } });
-      // 实例删除后，它的交易市场挂牌随之下架
+      // 实例删除后，它的交易市场挂牌与未支付续费/流量账单随之下架或取消
       await tx.marketListing.updateMany({ where: { instanceId: inst.id, status: 'ACTIVE' }, data: { status: 'REMOVED', endReason: 'instance deleted' } });
+      await cancelInstancePendingInvoices(tx, inst.id);
       await tx.ipAddress.updateMany({ where: { instanceId: inst.id }, data: { instanceId: null } });
       // 管理员删除时指定退款方式；其他情况（用户删除、到期释放）只退还从未开通的实例
       if (mode) refunded = await refundOnDelete(tx, inst, mode);

@@ -334,6 +334,8 @@ function TrafficReset({ inst }: { inst: AnyInstance }) {
   const confirm = useConfirm();
   const { data: me } = useMe();
   const reset = useCreateInvoice({
+    kind: 'TRAFFIC_RESET',
+    subject: inst.hostname,
     mutationFn: () => api.post<{ invoice: InvoiceDTO }>(`/instances/${inst.id}/reset-traffic`),
     onError: (e) => toast.fromError(e),
   });

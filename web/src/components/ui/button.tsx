@@ -32,7 +32,7 @@ const sizes: Record<ButtonSize, string> = {
 };
 
 export function buttonClass(variant: ButtonVariant = 'secondary', size: ButtonSize = 'md', className?: string) {
-  return cn(base, variants[variant], sizes[size], className);
+  return cn('pd-ui-button', base, variants[variant], sizes[size], className);
 }
 
 export interface ButtonProps extends Omit<ComponentProps<typeof BaseButton>, 'className'> {

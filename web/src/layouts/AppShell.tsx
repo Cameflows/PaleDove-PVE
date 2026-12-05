@@ -2,7 +2,7 @@ import { useMutation, useQueryClient } from '@tanstack/react-query';
 import { ChevronDown, ChevronsUpDown, ExternalLink, Languages, LogOut, Moon, PanelLeft, Plus, Search, Settings, Shield, Sun, UserRound, Wallet } from 'lucide-react';
 import { Suspense, useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import { Link, NavLink, Outlet, useLocation, useNavigate } from 'react-router';
-import { LOCALE_NAMES, LOCALES, type Locale, type MeDTO } from '../shared/index';
+import { LOCALE_NAMES, LOCALES, type Locale, type MeDTO, type PublicConfigDTO } from '../shared/index';
 import { hasStoredLocale, useI18n, type MessageKey } from '@/i18n';
 import { api } from '@/lib/api';
 import { cn } from '@/lib/cn';
@@ -13,6 +13,7 @@ import { usePreferenceSync } from '@/lib/preferences';
 import { prefetchAll, prefetchRoute } from '@/lib/routes';
 import { useCurrency, useMe, usePublicConfig } from '@/lib/queries';
 import { resolvedTheme, THEME_EVENT, toggleTheme } from '@/lib/theme';
+import { handoffToThemeIfNeeded } from '@/lib/theme-handoff';
 import { toast } from '@/lib/toast';
 import { ErrorBoundary } from '@/components/ErrorBoundary';
 import { PageTransition } from '@/components/PageTransition';
@@ -411,9 +412,22 @@ export function AppShell({ nav, area }: { nav: NavGroup[]; area: 'user' | 'admin
   };
 
   const logout = useMutation({
-    mutationFn: () => api.post('/auth/logout'),
-    onSettled: () => {
+    mutationFn: async () => {
+      // 并行刷新一次站点主题配置，确保后台刚切换自定义登录主题时也能即时判定，无额外等待
+      const [, latestSite] = await Promise.all([
+        api.post('/auth/logout').catch(() => undefined),
+        api.get<PublicConfigDTO>('/public/config').catch(() => null),
+      ]);
+      return latestSite;
+    },
+    onSettled: (latestSite) => {
+      const currentSite = latestSite ?? cfg ?? qc.getQueryData<PublicConfigDTO>(['public-config']);
+      if (handoffToThemeIfNeeded('/login', { replace: true, site: currentSite })) {
+        // 登录页已由自定义主题接管：直接整页替换跳转，不走 SPA navigate 也不清空当前缓存，彻底避免闪出内置登录页
+        return;
+      }
       qc.clear();
+      if (currentSite) qc.setQueryData(['public-config'], currentSite);
       navigate('/login', { replace: true });
       toast.success(t('shell.signedOutToast'));
     },
@@ -455,11 +469,13 @@ export function AppShell({ nav, area }: { nav: NavGroup[]; area: 'user' | 'admin
     </Tooltip>
   );
 
+  const pageHook = `pd-page-${location.pathname.replace(/^\/+|\/+$/g, '').replace(/[^a-zA-Z0-9]+/g, '-').toLowerCase() || 'root'}`;
+
   return (
-    <div className="min-h-dvh bg-sidebar" style={style}>
+    <div className={cn('pd-layout min-h-dvh bg-sidebar', area === 'admin' ? 'pd-admin-layout' : 'pd-console-layout', pageHook)} style={style}>
       {/* 桌面端侧边栏：可收起为图标栏 */}
       <aside
-        className={cn('fixed inset-y-0 left-0 z-30 hidden overflow-hidden transition-[width] duration-300 ease-smooth lg:block', collapsed ? 'w-14' : 'w-[15.5rem]', blocked && 'lg:hidden')}
+        className={cn('pd-sidebar fixed inset-y-0 left-0 z-30 hidden overflow-hidden transition-[width] duration-300 ease-smooth lg:block', collapsed ? 'w-14' : 'w-[15.5rem]', blocked && 'lg:hidden')}
       >
         <SidebarContent nav={nav} area={area} me={me} collapsed={collapsed} onLogout={() => logout.mutate()} />
       </aside>
@@ -480,7 +496,7 @@ export function AppShell({ nav, area }: { nav: NavGroup[]; area: 'user' | 'admin
         >
           <header
             ref={headerRef}
-            className={cn('sticky top-0 z-20 shrink-0 border-b bg-bg/95 transition-colors', scrolled ? 'border-line' : 'border-transparent')}
+            className={cn('pd-navbar sticky top-0 z-20 shrink-0 border-b bg-bg/95 transition-colors', scrolled ? 'border-line' : 'border-transparent')}
           >
             <ImpersonationBanner me={me} />
             <div className="flex h-14 items-center gap-2 px-3 sm:px-4">
@@ -529,7 +545,7 @@ export function AppShell({ nav, area }: { nav: NavGroup[]; area: 'user' | 'admin
             {maintenance && <MaintenanceBanner m={maintenance} admin={area === 'admin'} />}
           </header>
 
-          <main className="w-full flex-1 p-4 lg:px-6 lg:py-7">
+          <main className="pd-main w-full flex-1 p-4 lg:px-6 lg:py-7">
             {area === 'user' && !blocked && <OAuthBindBanner />}
             <div className="route-view">
               {/* 保持边界挂载：代码下载期间由路由 transition 保留当前页，准备好后再切换。 */}
@@ -542,7 +558,7 @@ export function AppShell({ nav, area }: { nav: NavGroup[]; area: 'user' | 'admin
               )}
             </div>
           </main>
-          {cfg?.footer && <footer className="px-6 pb-8 text-center text-xs text-fg-4">{cfg.footer}</footer>}
+          {cfg?.footer && <footer className="pd-footer px-6 pb-8 text-center text-xs text-fg-4">{cfg.footer}</footer>}
         </div>
       </div>
 

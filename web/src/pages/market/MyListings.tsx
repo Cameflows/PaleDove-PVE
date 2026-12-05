@@ -13,6 +13,7 @@ import { Select } from '@/components/ui/select';
 import { DataTable, Pagination, type Column } from '@/components/ui/table';
 import { TabBar } from '@/components/ui/tabs';
 import { useI18n } from '@/i18n';
+import { ThemeAwareRedirect } from '@/lib/theme-handoff';
 import { api, errorText } from '@/lib/api';
 import { cn } from '@/lib/cn';
 import { daysLeftText, formatDate, formatMoney } from '@/lib/format';
@@ -179,7 +180,7 @@ export default function MyListings() {
   };
 
   if (meLoading) return null;
-  if (!me) return <Navigate to={`/login?redirect=${encodeURIComponent(location.pathname)}`} replace />;
+  if (!me) return <ThemeAwareRedirect to={`/login?redirect=${encodeURIComponent(location.pathname)}`} replace />;
   if (!isUser) return <Navigate to="/market" replace />;
   if (cfg && !cfg.marketEnabled) {
     return (

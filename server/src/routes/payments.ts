@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
-import { EPAY_METHODS, PAYMENT_STATUSES, type PayChannelsViewDTO } from '../shared/index.ts';
+import { EPAY_METHODS, PAYMENT_STATUSES, type AdminPaymentsDTO, type PayChannelsViewDTO } from '../shared/index.ts';
 import { adminGuard, consoleGuard, ensureFound, idParam, logActivity, pageQuery, paging, panelUrl, parse, requireAdmin, requireUser } from '../lib/http.ts';
 import { decrypt, encrypt } from '../lib/crypto.ts';
 import { badRequest, notFound } from '../lib/errors.ts';
@@ -16,6 +16,7 @@ import {
   confirmHeleketOrder,
   confirmStripeSession,
   createPayment,
+  expireStalePayments,
   handleEpayNotify,
   maskedChannel,
   payChannels,
@@ -29,7 +30,7 @@ import {
   type PayChannelConfig,
 } from '../services/payments/payments.ts';
 import { verifyStripeWebhook } from '../services/payments/stripe.ts';
-import { toPayment } from '../services/serializers.ts';
+import { money, toPayment } from '../services/serializers.ts';
 
 /** 用户充值接口 */
 export async function paymentRoutes(app: FastifyInstance) {
@@ -39,14 +40,23 @@ export async function paymentRoutes(app: FastifyInstance) {
 
   app.get('/api/payments', async (req) => {
     const user = requireUser(req);
-    const q = parse(pageQuery, req.query);
-    const where = { userId: user.id };
+    await expireStalePayments();
+    const q = parse(
+      pageQuery.extend({
+        status: z.enum(PAYMENT_STATUSES).optional(),
+      }),
+      req.query,
+    );
+    const where: Prisma.PaymentWhereInput = {
+      userId: user.id,
+      ...(q.status ? { status: q.status } : {}),
+    };
     const [items, total, names] = await Promise.all([
       prisma.payment.findMany({ where, orderBy: { id: 'desc' }, ...paging(q) }),
       prisma.payment.count({ where }),
       paymentNames(),
     ]);
-    return { items: items.map((p) => toPayment(p, names(p))), total, ...q };
+    return { items: items.map((p) => toPayment(p, names(p))), total, page: q.page, pageSize: q.pageSize };
   });
 
   app.post('/api/payments', { config: { rateLimit: { max: 10, timeWindow: '1 minute' } } }, async (req) => {
@@ -326,7 +336,8 @@ export async function adminPaymentRoutes(app: FastifyInstance) {
     return view(panelUrl(req));
   });
 
-  app.get('/api/admin/payments', async (req) => {
+  app.get('/api/admin/payments', async (req): Promise<AdminPaymentsDTO> => {
+    await expireStalePayments();
     const q = parse(
       pageQuery.extend({
         status: z.enum(PAYMENT_STATUSES).optional(),
@@ -341,21 +352,32 @@ export async function adminPaymentRoutes(app: FastifyInstance) {
       ...(q.q
         ? {
             OR: [
-              { no: { contains: q.q } },
-              { externalId: { contains: q.q } },
+              { no: containsInsensitive(q.q) },
+              { externalId: containsInsensitive(q.q) },
               { user: { username: containsInsensitive(q.q) } },
               { user: { email: containsInsensitive(q.q) } },
             ],
           }
         : {}),
     };
-    const [items, total, paid, names] = await Promise.all([
+    const [items, total, paid, pending, names] = await Promise.all([
       prisma.payment.findMany({ where, orderBy: { id: 'desc' }, include: { user: { select: { id: true, username: true } } }, ...paging(q) }),
       prisma.payment.count({ where }),
-      prisma.payment.aggregate({ where: { ...where, status: 'PAID' }, _sum: { amount: true } }),
+      prisma.payment.aggregate({ where: { AND: [where, { status: 'PAID' }] }, _sum: { amount: true, fee: true }, _count: { _all: true } }),
+      prisma.payment.aggregate({ where: { AND: [where, { status: 'PENDING' }] }, _sum: { amount: true }, _count: { _all: true } }),
       paymentNames(),
     ]);
-    return { items: items.map((p) => toPayment(p, names(p))), total, page: q.page, pageSize: q.pageSize, paidAmount: paid._sum.amount?.toFixed(2) ?? '0.00' };
+    return {
+      items: items.map((p) => toPayment(p, names(p))),
+      total,
+      page: q.page,
+      pageSize: q.pageSize,
+      paidAmount: money(paid._sum.amount),
+      feeAmount: money(paid._sum.fee),
+      paidCount: paid._count._all,
+      pendingCount: pending._count._all,
+      pendingAmount: money(pending._sum.amount),
+    };
   });
 
   app.post('/api/admin/payments/:id/complete', async (req) => {

@@ -54,6 +54,7 @@ export const loaders = {
   adminCouponEdit: () => import('@/pages/admin/billing/CouponEdit'),
   adminAnnouncements: () => import('@/pages/admin/Announcements'),
   adminDocuments: () => import('@/pages/admin/Documents'),
+  adminThemes: () => import('@/pages/admin/themes/Themes'),
   adminTasks: () => import('@/pages/admin/Tasks'),
   adminSettings: () => import('@/pages/admin/settings/Settings'),
   adminMarket: () => import('@/pages/admin/MarketAdmin'),
@@ -115,6 +116,7 @@ const ROUTES: Array<[RegExp, Loader[]]> = [
   [/^\/admin\/affiliate/, [L.adminAffiliate]],
   [/^\/admin\/announcements/, [L.adminAnnouncements]],
   [/^\/admin\/documents/, [L.adminDocuments]],
+  [/^\/admin\/themes/, [L.adminThemes]],
   [/^\/admin\/tasks/, [L.adminTasks]],
   [/^\/admin\/settings/, [L.adminSettings]],
 ];

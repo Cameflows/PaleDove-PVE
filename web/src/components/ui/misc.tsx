@@ -13,7 +13,7 @@ import { toast } from '@/lib/toast';
 
 export function Card({ className, children, ...rest }: ComponentProps<'div'>) {
   return (
-    <div className={cn('min-w-0 rounded-xl border border-line bg-surface', className)} {...rest}>
+    <div className={cn('pd-ui-card min-w-0 rounded-xl border border-line bg-surface', className)} {...rest}>
       {children}
     </div>
   );

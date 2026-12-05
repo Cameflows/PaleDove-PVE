@@ -11,3 +11,4 @@ export * from './avatar';
 export * from './ping';
 export * from './night-market';
 export * from './popups';
+export * from './themes';

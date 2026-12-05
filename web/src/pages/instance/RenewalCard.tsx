@@ -51,6 +51,8 @@ export function RenewalCard({ inst }: { inst: AnyInstance }) {
   const duration = monthsLabel(CYCLE_MONTHS[inst.billingCycle] * periods);
 
   const renew = useCreateInvoice({
+    kind: 'RENEW',
+    subject: (body: { periods: number; couponCode?: string }) => `${inst.hostname} · ${monthsLabel(CYCLE_MONTHS[inst.billingCycle] * body.periods)}`,
     mutationFn: (body: { periods: number; couponCode?: string }) => api.post<{ invoice: InvoiceDTO }>(`${instancePath}/renew`, body),
     onCreated: () => setCoupon(null),
     onError: (error) => toast.fromError(error, t('settings.renewFailed')),

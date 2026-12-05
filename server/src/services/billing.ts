@@ -99,6 +99,7 @@ export async function saleNodes(productId: number, region: string): Promise<Sale
       .filter(
         (plan) =>
           node.status !== 'OFFLINE' &&
+          node.status !== 'PENDING' &&
           active < node.maxInstances &&
           isPublicIpv4Mode(node.networkMode) === !isNatType(plan.type) &&
           nodeFitsIpv6(node, plan.ipv6Count) &&
@@ -126,7 +127,7 @@ export async function activeInstanceCount(planId: number): Promise<number> {
   return prisma.instance.count({ where: { planId, status: { notIn: ['DELETED'] } } });
 }
 
-export async function purchase(user: User, input: PurchaseInput, context?: { invoiceId: number }): Promise<Instance> {
+export async function purchase(user: User, input: PurchaseInput, context?: { invoiceId: number; onOrder?: (order: { id: number; no: string }) => void }): Promise<Instance> {
   if (input.nightMarketOfferId && !context) throw badRequest(t('night.invoiceMismatch'));
   if (input.nightMarketOfferId && input.couponCode) throw badRequest(t('night.noStacking'));
   const plan = await prisma.plan.findUnique({ where: { id: input.planId }, include: { product: { include: { nodes: true } } } });
@@ -147,9 +148,15 @@ export async function purchase(user: User, input: PurchaseInput, context?: { inv
       n.enabled &&
       n.region === input.region &&
       n.status !== 'OFFLINE' &&
+      n.status !== 'PENDING' &&
       isPublicIpv4Mode(n.networkMode) === !isNatType(plan.type) &&
       nodeFitsIpv6(n, plan.ipv6Count),
   );
+  // 若用户指定的节点仍处于待安装状态，给出明确原因而非泛化的无库存提示
+  if (input.nodeId) {
+    const picked = plan.product.nodes.find((n) => n.id === input.nodeId && n.enabled && n.region === input.region);
+    if (picked?.status === 'PENDING') throw conflict(t('adminCreate.nodePending'));
+  }
   // 宿主机可以只提供部分镜像
   const withImage = candidates.filter((n) => nodeAllowsImage(n, image));
   if (candidates.length && !withImage.length) throw badRequest(t('image.notInRegion'));
@@ -171,7 +178,7 @@ export async function purchase(user: User, input: PurchaseInput, context?: { inv
   const password = input.password || generatePassword();
   const now = new Date();
 
-  const { instance, task } = await withAllocLocks(node, isNatType(plan.type), (hostIps) =>
+  const { instance, task, order } = await withAllocLocks(node, isNatType(plan.type), (hostIps) =>
     prisma.$transaction(async (tx) => {
       const no = orderNo();
       if (input.nightMarketOfferId) await lockNightMarket(tx);
@@ -253,10 +260,11 @@ export async function purchase(user: User, input: PurchaseInput, context?: { inv
         await tx.invoice.update({ where: { id: context!.invoiceId }, data: { status: 'PAID', paidAt: new Date(), instanceId: created.instance.id } });
       }
       await awardCommission(tx, order);
-      return created;
+      return { ...created, order: { id: order.id, no: order.no } };
     }),
   );
 
+  context?.onOrder?.(order);
   await dispatchTask(task);
   return instance;
 }
@@ -459,10 +467,10 @@ export async function adminCreateInstance(admin: User, input: AdminCreateInput):
 export async function renew(
   instanceId: number,
   periods: number,
-  opts: { userId?: number | null; auto?: boolean; couponCode?: string } = {},
+  opts: { userId?: number | null; auto?: boolean; couponCode?: string; onOrder?: (order: { id: number; no: string }) => void } = {},
 ): Promise<Instance> {
   if (!Number.isInteger(periods) || periods < 1 || periods > 36) throw badRequest(t('renew.invalidPeriods'));
-  const result = await prisma.$transaction(async (tx) => {
+  const { instance: result, order } = await prisma.$transaction(async (tx) => {
     const inst = await tx.instance.findUniqueOrThrow({ where: { id: instanceId } });
     if (['DELETED', 'DELETING'].includes(inst.status)) throw badRequest(t('renew.deleted'));
     if (inst.status === 'CREATING' && !inst.provisionedAt) throw badRequest(t('renew.notProvisioned'));
@@ -506,9 +514,11 @@ export async function renew(
     if (coupon) await consumeCoupon(tx, coupon.coupon, order, amount, coupon.discount);
     await awardCommission(tx, order);
     // 续费时用了新的循环抵扣优惠码：改为绑定它
-    return tx.instance.update({ where: { id: inst.id }, data: { expiresAt, ...(coupon?.coupon.mode === 'RECURRING' ? { couponId: coupon.coupon.id } : {}) } });
+    const updated = await tx.instance.update({ where: { id: inst.id }, data: { expiresAt, ...(coupon?.coupon.mode === 'RECURRING' ? { couponId: coupon.coupon.id } : {}) } });
+    return { instance: updated, order: { id: order.id, no: order.no } };
   });
 
+  opts.onOrder?.(order);
   if (result.status === 'SUSPENDED' && result.suspendReason === 'EXPIRED') {
     await enqueueTask({ instanceId: result.id, type: 'UNSUSPEND', userId: opts.userId ?? null, exclusive: false });
   }

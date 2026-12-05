@@ -36,6 +36,7 @@ import { productPing } from '../services/agent/ping.ts';
 import { getNightConfig } from '../services/night-market.ts';
 import { saleNodes } from '../services/billing.ts';
 import { publicPopups } from '../services/popups.ts';
+import { getPublicThemeInfo } from '../services/themes.ts';
 
 const passwordSchema = z.string().min(8, m('v.passwordMin')).max(128, m('v.passwordTooLong'));
 const countrySchema = z.string().regex(/^[A-Z]{2}$/, m('v.country'));
@@ -113,10 +114,13 @@ export default async function authRoutes(app: FastifyInstance) {
   // 每个页面都会请求：与请求无关的部分缓存在 Redis（多进程共用，设置修改时立即失效）；维护状态随时间与登录用户变化，按请求计算
   app.get('/api/public/config', async (req): Promise<PublicConfigDTO> => {
     const { base, full } = await cached('settings', 'public-config', 300, async () => {
-      const s = await getSettings();
-      const base: Omit<PublicConfigDTO, 'maintenance' | 'popups'> = { nightMarketEnabled: (await getNightConfig()).enabled, siteName: s.siteName, icon: siteIconUrl(await getSetting('siteIcon')), avatarApiBase: s.avatarApiBase, nodeSwitchFee: s.nodeSwitchFee, allowRegister: s.allowRegister, requireEmailVerification: s.requireEmailVerification,
+      const [s, themeInfo] = await Promise.all([getSettings(), getPublicThemeInfo()]);
+      const base: Omit<PublicConfigDTO, 'maintenance' | 'popups'> = {
+        nightMarketEnabled: (await getNightConfig()).enabled, siteName: s.siteName, icon: siteIconUrl(await getSetting('siteIcon')), avatarApiBase: s.avatarApiBase, nodeSwitchFee: s.nodeSwitchFee, allowRegister: s.allowRegister, requireEmailVerification: s.requireEmailVerification,
         allowTickets: s.allowTickets, signupBonus: s.signupBonus, emailDomainMode: s.emailDomainMode, emailDomains: s.emailDomainMode === 'OFF' ? [] : s.emailDomains, mailEnabled: isMailConfigured(await getSetting('mail')),
-        currency: s.currency, footer: s.footer, oauth: await activeProviders(), legalRequireAgree: (await getSetting('legal')).requireAgree, affEnabled: s.affEnabled, affRateNew: s.affRateNew, affRateRenew: s.affRateRenew, marketEnabled: s.marketEnabled, marketFeeRate: s.marketFeeRate, marketMinDays: s.marketMinDays };
+        currency: s.currency, footer: s.footer, oauth: await activeProviders(), legalRequireAgree: (await getSetting('legal')).requireAgree, affEnabled: s.affEnabled, affRateNew: s.affRateNew, affRateRenew: s.affRateRenew, marketEnabled: s.marketEnabled, marketFeeRate: s.marketFeeRate, marketMinDays: s.marketMinDays,
+        theme: themeInfo.theme, themeAreas: themeInfo.areas, themeRoutes: themeInfo.routes, themeExcludeRoutes: themeInfo.excludeRoutes, themeSettings: themeInfo.settings, theme_settings: themeInfo.theme_settings, customTitle: themeInfo.customTitle, customDescription: themeInfo.customDescription,
+      };
       return { base, full: await getSetting('maintenance') };
     });
     const { allowEmails: _allowEmails, ...maintenance } = full;

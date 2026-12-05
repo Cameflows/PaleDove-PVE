@@ -148,16 +148,18 @@ export default function Market() {
             <Empty icon={<Store />} title={filtered ? t('market.noMatch') : t('market.empty')} description={filtered ? undefined : t('market.emptyDesc')} />
           </Card>
         ) : (
-          <>
+          <div className="space-y-4">
             <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4">
               {items.map((l) => (
                 <MarketCard key={l.id} listing={l} onBuy={setBuying} onHistory={setHistory} onPing={setPinging} />
               ))}
             </div>
-            <Card className="rounded-md">
-              <Pagination page={page} pageSize={PAGE_SIZE} total={q.data?.total ?? 0} onChange={setPage} />
-            </Card>
-          </>
+            {(q.data?.total ?? 0) > PAGE_SIZE && (
+              <Card className="overflow-hidden rounded-md [&>div]:border-t-0">
+                <Pagination page={page} pageSize={PAGE_SIZE} total={q.data?.total ?? 0} onChange={setPage} />
+              </Card>
+            )}
+          </div>
         )}
         </DataTransition>
         <p className="flex items-start gap-1.5 text-xs text-fg-3">

@@ -22,6 +22,7 @@ import { formatBandwidth, formatCores, formatMemory, formatMoney, formatPrice, f
 import { cheapest } from '@/lib/plans';
 import { useCurrency, useMe, usePublicConfig } from '@/lib/queries';
 import { toast } from '@/lib/toast';
+import { handoffToThemeIfNeeded } from '@/lib/theme-handoff';
 import { useCreateInvoice } from '@/hooks/create-invoice';
 
 function randomHostname() {
@@ -351,7 +352,7 @@ export default function Store() {
   const nodes = saleNodes.data?.nodes ?? [];
   const multiNode = nodes.length > 1;
   const node = nodes.find(n => n.id === nodeId) ?? nodes.find(n => planId && n.plans.includes(planId)) ?? nodes.find(n => n.plans.length) ?? nodes[0] ?? null;
-  const nodeOffline = node?.status === 'OFFLINE';
+  const nodeOffline = node?.status === 'OFFLINE' || node?.status === 'PENDING';
   // 单台和离线宿主机也按自己的镜像列表筛选；节点信息加载前不回退到地区镜像并集。
   const allowedImages = node ? node.imageIds : [];
   const usable = (images.data ?? []).filter((i) => (plan && isVmType(plan.type) ? i.forVm : i.forContainer) && (allowedImages === null || allowedImages.includes(i.id)));
@@ -433,6 +434,8 @@ export default function Store() {
   ].filter(Boolean) as string[];
 
   const order = useCreateInvoice({
+    kind: 'PURCHASE',
+    subject: plan ? `${product?.name ? `${product.name} · ` : ''}${plan.name}` : undefined,
     mutationFn: () => api.post<{ invoice: InvoiceDTO }>('/store/orders', { planId, region, imageId, cycle, hostname, password, sshKeys: combineSshKeys(savedKeys, keyIds, sshKeys), couponCode: nightMatches ? undefined : coupon?.code, nightMarketOfferId: nightMatches ? nightOfferId : undefined, nodeId: node?.id }),
     onCreated: () => { void qc.invalidateQueries({ queryKey: ['night-market'] }); void qc.invalidateQueries({ queryKey: ['night-offer'] }); },
     onError: (e) => setError(errorText(e)),
@@ -652,7 +655,10 @@ export default function Store() {
                   <Button
                     className="flex-1"
                     disabled={!plan}
-                    onClick={() => navigate(`/login?redirect=${encodeURIComponent(`/store?plan=${planId}${cycle ? `&cycle=${cycle}` : ''}${region ? `&region=${encodeURIComponent(region)}` : ''}`)}`)}
+                    onClick={() => {
+                      const target = `/login?redirect=${encodeURIComponent(`/store?plan=${planId}${cycle ? `&cycle=${cycle}` : ''}${region ? `&region=${encodeURIComponent(region)}` : ''}`)}`;
+                      if (!handoffToThemeIfNeeded(target, { site })) navigate(target);
+                    }}
                   >
                     {t('login.signIn')}
                   </Button>
@@ -660,7 +666,10 @@ export default function Store() {
                     variant="primary"
                     className="flex-1"
                     disabled={!plan}
-                    onClick={() => navigate(`${site?.allowRegister === false ? '/login' : '/register'}?redirect=${encodeURIComponent(`/store?plan=${planId}${cycle ? `&cycle=${cycle}` : ''}${region ? `&region=${encodeURIComponent(region)}` : ''}`)}`)}
+                    onClick={() => {
+                      const target = `${site?.allowRegister === false ? '/login' : '/register'}?redirect=${encodeURIComponent(`/store?plan=${planId}${cycle ? `&cycle=${cycle}` : ''}${region ? `&region=${encodeURIComponent(region)}` : ''}`)}`;
+                      if (!handoffToThemeIfNeeded(target, { site })) navigate(target);
+                    }}
                   >
                     {t('store.registerToBuy')}
                   </Button>

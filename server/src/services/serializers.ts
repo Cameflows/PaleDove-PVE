@@ -7,6 +7,7 @@ import type {
   AdminUserDTO,
   AnnouncementDTO,
   BalanceLogDTO,
+  BillingCycle,
   ImageDTO,
   InvoiceDTO,
   InvoicePurchaseConfigDTO,
@@ -27,7 +28,7 @@ import type {
   TaskDTO,
   PlanRegionInfo,
 } from '../shared/index.ts';
-import { bootOptions, hasIpv6Mode, isNatType, isPublicIpv4Mode, nodeAllowsImage, nodeImageIds, parseIpv6List, productNodeOption } from '../shared/index.ts';
+import { BILLING_CYCLES, bootOptions, hasIpv6Mode, isNatType, isPublicIpv4Mode, nodeAllowsImage, nodeImageIds, parseIpv6List, productNodeOption } from '../shared/index.ts';
 import { prisma } from '../lib/prisma.ts';
 import { createHash } from 'node:crypto';
 import { DEFAULT_AVATAR_STYLE, isAvatarStyle, type AvatarDTO } from '../shared/index.ts';
@@ -460,13 +461,29 @@ export function toOrder(
 
 export function toInvoice(
   i: Invoice & {
-    instance?: Pick<Instance, 'hostname' | 'type'> | null;
+    instance?: (Pick<Instance, 'hostname' | 'type'> & { billingCycle?: BillingCycle }) | null;
     plan?: { name: string; product: { name: string } } | null;
-    user?: { id: number; username: string; email: string };
+    user?: { id: number; username: string; email: string; balance?: Prisma.Decimal };
   },
 ): InvoiceDTO {
-  const payload = i.payload as { purchaseConfig?: InvoicePurchaseConfigDTO; nightMarket?: InvoiceDTO['nightMarket']; discountSource?: string; couponCode?: string; appliedCouponCode?: string } | null;
+  const payload = i.payload as {
+    purchaseConfig?: InvoicePurchaseConfigDTO;
+    nightMarket?: InvoiceDTO['nightMarket'];
+    discountSource?: string;
+    couponCode?: string;
+    appliedCouponCode?: string;
+    periods?: unknown;
+    cycle?: unknown;
+    orderNo?: unknown;
+  } | null;
   const couponCode = payload?.appliedCouponCode ?? payload?.couponCode ?? null;
+  const periods = i.type === 'RENEW' && typeof payload?.periods === 'number' && Number.isInteger(payload.periods) && payload.periods > 0 ? payload.periods : null;
+  const rawCycle =
+    payload?.purchaseConfig?.cycle ??
+    (typeof payload?.cycle === 'string' && BILLING_CYCLES.includes(payload.cycle as BillingCycle) ? (payload.cycle as BillingCycle) : null) ??
+    i.instance?.billingCycle ??
+    null;
+  const orderNo = typeof payload?.orderNo === 'string' && payload.orderNo ? payload.orderNo : null;
   return {
     id: i.id,
     no: i.no,
@@ -480,9 +497,21 @@ export function toInvoice(
     instanceId: i.instanceId,
     instance: i.instance ? { hostname: i.instance.hostname, type: i.instance.type } : null,
     plan: i.plan ? { name: i.plan.name, product: i.plan.product.name } : null,
+    periods,
+    cycle: i.type === 'TRAFFIC_RESET' ? null : rawCycle,
+    orderNo,
     purchaseConfig: i.type === 'PURCHASE' ? payload?.purchaseConfig ?? null : null,
     nightMarket: payload?.nightMarket ?? null,
-    ...(i.user ? { user: { id: i.user.id, username: i.user.username, email: i.user.email } } : {}),
+    ...(i.user
+      ? {
+          user: {
+            id: i.user.id,
+            username: i.user.username,
+            email: i.user.email,
+            ...(i.user.balance !== undefined ? { balance: money(i.user.balance) } : {}),
+          },
+        }
+      : {}),
     expiresAt: iso(i.expiresAt),
     paidAt: iso(i.paidAt),
     createdAt: i.createdAt.toISOString(),
@@ -698,6 +727,7 @@ export function toPayment(p: Payment & { user?: Pick<User, 'id' | 'username'> },
     payAmount: money(p.payAmount),
     currency: p.currency,
     status: p.status,
+    ...(p.user && p.externalId ? { externalId: p.externalId } : {}),
     paidAt: iso(p.paidAt),
     createdAt: p.createdAt.toISOString(),
     ...(p.user ? { user: { id: p.user.id, username: p.user.username } } : {}),

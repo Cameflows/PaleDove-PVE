@@ -5,7 +5,8 @@ import { redis } from '../lib/redis.ts';
 import { getSettings } from '../lib/settings.ts';
 import { nextTrafficReset } from '../lib/time.ts';
 import { changeBalance } from './billing.ts';
-import { createRenewInvoice } from './invoices.ts';
+import { createRenewInvoice, expireOverdueInvoices, payInvoice } from './invoices.ts';
+import { expireStalePayments } from './payments/payments.ts';
 import { collectNode } from './metrics.ts';
 import { sampleNodeBandwidth } from './bandwidth.ts';
 import { enqueueTask, hasActiveTask } from './tasks.ts';
@@ -95,6 +96,11 @@ export async function runExpiryChecks(log: Log): Promise<void> {
   const settings = await getSettings();
   const now = new Date();
 
+  await Promise.all([
+    expireOverdueInvoices(prisma, {}, now).catch((err) => log.warn(`expire invoices failed: ${errorMessage(err)}`)),
+    expireStalePayments().catch((err) => log.warn(`expire payments failed: ${errorMessage(err)}`)),
+  ]);
+
   // 1. 自动续费
   const renewBefore = new Date(now.getTime() + settings.autoRenewHours * 3600_000);
   const toRenew = await prisma.instance.findMany({
@@ -104,15 +110,16 @@ export async function runExpiryChecks(log: Log): Promise<void> {
       status: { in: ['RUNNING', 'STOPPED', 'SUSPENDED', 'ERROR'] },
       provisionedAt: { not: null },
     },
-    select: { id: true, hostname: true },
+    select: { id: true, userId: true, hostname: true },
   });
   for (const inst of toRenew) {
     // 每个实例每 6 小时最多尝试一次，避免余额不足时反复失败
     const guard = await redis.set(`autorenew:${inst.id}`, '1', 'EX', 6 * 3600, 'NX');
     if (!guard) continue;
     try {
-      const invoice = await createRenewInvoice((await prisma.instance.findUniqueOrThrow({ where: { id: inst.id }, select: { userId: true } })).userId, inst.id, 1);
-      log.info(`auto-renew invoice created #${inst.id} ${inst.hostname} ${invoice.no}`);
+      const invoice = await createRenewInvoice(inst.userId, inst.id, 1);
+      const paid = await payInvoice(invoice.id, inst.userId, { auto: true });
+      log.info(`auto-renew settled #${inst.id} ${inst.hostname} ${paid.no}`);
     } catch (err) {
       log.warn(`auto-renew failed #${inst.id}: ${errorMessage(err)}`);
       if ((err as { code?: string }).code === 'INSUFFICIENT_BALANCE') {

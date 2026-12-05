@@ -235,4 +235,5 @@ export const common = {
   'nav.market': '交易市场',
   'nav.marketMine': '我的上架',
   'nav.admin.market': '交易市场',
+  'nav.admin.themes': '主题管理',
 } as const;

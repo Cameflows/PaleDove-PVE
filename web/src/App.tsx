@@ -10,6 +10,7 @@ import {
   Megaphone,
   MessagesSquare,
   Package,
+  Palette,
   Calculator,
   TicketPercent,
   ScrollText,
@@ -26,10 +27,11 @@ import {
   Radar,
   MoonStar,
 } from 'lucide-react';
-import { lazy, Suspense, useEffect, type ComponentType, type ReactNode } from 'react';
+import { lazy, Suspense, useEffect, useLayoutEffect, type ComponentType, type ReactNode } from 'react';
 import { Navigate, Outlet, Route, Routes, useLocation, useNavigate } from 'react-router';
 import { AppShell, type NavGroup } from './layouts/AppShell';
 import { TopProgress } from './components/TopProgress';
+import { InvoiceTransitionOverlay } from './components/billing/InvoiceTransitionOverlay';
 import { RouteContent } from './components/RouteContent';
 import { PageTransition } from './components/PageTransition';
 import { SitePopups } from './components/SitePopups';
@@ -42,6 +44,15 @@ import { useRoutePrefetch } from './lib/route-prefetch';
 import { useInteractionFeedback } from './hooks/interaction-feedback';
 import { PublicLayout } from './components/landing/PublicShell';
 import LoginPage from './pages/auth/Login';
+import {
+  clearThemeHandoffKey,
+  handoffToThemeIfNeeded,
+  readThemeHandoffKey,
+  shouldThemeHandleTarget,
+  ThemeAwareRedirect,
+  themeHandoffKey,
+  writeThemeHandoffKey,
+} from './lib/theme-handoff';
 import { consoleRedirect, LEGACY_CONSOLE_PATHS } from './shared/index';
 
 // 页面按路由拆分：首屏只加载布局和当前页，其余在访问时下载；加载函数与预加载共用（lib/routes.ts）
@@ -99,6 +110,7 @@ const AdminAffiliate = def(loaders.adminAffiliate);
 const AdminCouponEdit = def(loaders.adminCouponEdit);
 const AdminAnnouncements = def(loaders.adminAnnouncements);
 const AdminDocuments = def(loaders.adminDocuments);
+const AdminThemes = def(loaders.adminThemes);
 const AdminTasks = def(loaders.adminTasks);
 const AdminSettings = def(loaders.adminSettings);
 
@@ -162,6 +174,7 @@ const adminNav: NavGroup[] = [
       { to: '/admin/night-market', label: 'night.adminTitle', icon: <MoonStar /> },
       { to: '/admin/announcements', label: 'nav.admin.announcements', icon: <Megaphone /> },
       { to: '/admin/documents', label: 'nav.admin.documents', icon: <BookOpen /> },
+      { to: '/admin/themes', label: 'nav.admin.themes', icon: <Palette /> },
       { to: '/admin/tasks', label: 'nav.admin.tasks', icon: <ListChecks /> },
       { to: '/admin/tickets', label: 'ticket.title', icon: <MessagesSquare /> },
       { to: '/admin/settings', label: 'nav.admin.settings', icon: <Settings /> },
@@ -174,9 +187,9 @@ function RequireAuth({ admin = false, children }: { admin?: boolean; children: R
   const { data: me, isLoading } = useMe();
   const location = useLocation();
   if (isLoading) return <FullPageLoading />;
-  if (!me) return <Navigate to={`/login?redirect=${encodeURIComponent(location.pathname + location.search + location.hash)}`} replace />;
-  if (admin && me.role !== 'ADMIN') return <Navigate to="/console/dashboard" replace />;
-  if (!admin && me.role !== 'USER') return <Navigate to="/admin" replace />;
+  if (!me) return <ThemeAwareRedirect to={`/login?redirect=${encodeURIComponent(location.pathname + location.search + location.hash)}`} replace />;
+  if (admin && me.role !== 'ADMIN') return <ThemeAwareRedirect to="/console/dashboard" replace />;
+  if (!admin && me.role !== 'USER') return <ThemeAwareRedirect to="/admin" replace />;
   return <>{children}</>;
 }
 
@@ -213,19 +226,54 @@ export default function App() {
     icon.removeAttribute('type');
   }, [site?.icon]);
   useEffect(() => {
-    if (site?.siteName && ['/', '/login', '/verify-email'].includes(location.pathname)) document.title = site.siteName;
-  }, [site?.siteName, location.pathname]);
+    const title = site?.customTitle || site?.siteName;
+    if (title && ['/', '/login', '/verify-email'].includes(location.pathname)) document.title = title;
+  }, [site?.customTitle, site?.siteName, location.pathname]);
   useEffect(() => {
-    // 会话失效时清空缓存并回到登录页
+    if (!site?.customDescription) return;
+    let meta = document.querySelector<HTMLMetaElement>('meta[name="description"]');
+    if (!meta) { meta = document.createElement('meta'); meta.name = 'description'; document.head.append(meta); }
+    meta.content = site.customDescription;
+  }, [site?.customDescription]);
+  // 同步判定当前路由是否需要交由服务端自定义主题渲染；命中时在渲染期即拦截，避免内置登录/公开页闪现
+  const currentTarget = `${location.pathname}${location.search}`;
+  const themeCovered = !!site && shouldThemeHandleTarget(currentTarget, site);
+  const currentHandoffKey = site && themeCovered ? themeHandoffKey(site.theme, location.pathname) : '';
+  const pendingThemeHandoff = Boolean(currentHandoffKey && readThemeHandoffKey() !== currentHandoffKey);
+
+  useLayoutEffect(() => {
+    if (!site) return;
+    if (pendingThemeHandoff && currentHandoffKey) {
+      writeThemeHandoffKey(currentHandoffKey);
+      window.location.reload();
+      return;
+    }
+    if (!themeCovered) clearThemeHandoffKey();
+  }, [site, themeCovered, pendingThemeHandoff, currentHandoffKey]);
+
+  useEffect(() => {
+    // 会话失效时回到登录页；若登录页已被自定义主题接管则直接整页跳转，避免先闪出内置登录页
     setUnauthorizedHandler(() => {
+      const loginUrl = `/login?redirect=${encodeURIComponent(window.location.pathname + window.location.search + window.location.hash)}`;
+      if (handoffToThemeIfNeeded(loginUrl, { replace: true })) return;
       queryClient.setQueryData(['me'], null);
-      navigate(`/login?redirect=${encodeURIComponent(window.location.pathname + window.location.search + window.location.hash)}`, { replace: true });
+      navigate(loginUrl, { replace: true });
     });
   }, [navigate]);
+
+  if (pendingThemeHandoff) {
+    return (
+      <>
+        <TopProgress />
+        <FullPageLoading />
+      </>
+    );
+  }
 
   return (
     <>
     <TopProgress />
+    <InvoiceTransitionOverlay />
     <SitePopups />
     <Suspense fallback={<FullPageLoading />}>
     <RouteContent>
@@ -322,6 +370,7 @@ export default function App() {
         <Route path="payments" element={<Navigate to="/admin/billing?tab=recharge" replace />} />
         <Route path="announcements" element={<AdminAnnouncements />} />
         <Route path="documents" element={<AdminDocuments />} />
+        <Route path="themes" element={<AdminThemes />} />
         <Route path="tasks" element={<AdminTasks />} />
         <Route path="tickets" element={<Tickets admin />} />
         <Route path="tickets/:id" element={<Tickets admin />} />

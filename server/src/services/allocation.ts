@@ -1,5 +1,5 @@
 import { randomInt } from 'node:crypto';
-import { getIncus } from '../incus/index.ts';
+import { getIncus, IncusError } from '../incus/index.ts';
 import { badRequest, conflict } from '../lib/errors.ts';
 import { allocateFromCidr, allocateIpv6Prefix, bigIntToIpv6, isIPv4, parseIpv6Cidr, parseCidr } from '../lib/ip.ts';
 import { parseIpv6List } from '../shared/index.ts';
@@ -14,7 +14,7 @@ export async function ensureNatNetwork(node: Node): Promise<Node> {
   const incus = await getIncus(node);
   const network = await incus.getNetwork(node.natNetwork);
   const cidr = network.config['ipv4.address'];
-  if (!cidr || cidr === 'none') throw new Error(t('node.noIpv4Network', { network: node.natNetwork }));
+  if (!cidr || cidr === 'none') throw new IncusError(t('node.noIpv4Network', { network: node.natNetwork }), 502);
   parseCidr(cidr);
   return prisma.node.update({ where: { id: node.id }, data: { natCidr: cidr } });
 }
@@ -40,7 +40,7 @@ export async function usedPrivateIps(db: Db, node: Node, hostIps: ReadonlySet<st
 }
 
 export async function allocatePrivateIp(db: Db, node: Node, hostIps: ReadonlySet<string>): Promise<string> {
-  if (!node.natCidr) throw new Error(t('node.natNotSynced'));
+  if (!node.natCidr) throw conflict(t('node.natNotSynced'));
   const ip = allocateFromCidr(node.natCidr, await usedPrivateIps(db, node, hostIps));
   if (!ip) throw conflict(t('node.privateIpExhausted'));
   return ip;

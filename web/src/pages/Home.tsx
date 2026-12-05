@@ -478,11 +478,11 @@ export default function HomePage() {
   const checks = [t('home.point.instant'), t('lp.point.ports'), t('lp.point.vpc'), t('lp.point.snapshot')];
 
   return (
-    <div className="min-h-dvh overflow-x-clip bg-bg">
+    <div className="pd-layout pd-public-layout pd-page-home min-h-dvh overflow-x-clip bg-bg">
       <PublicHeader active="top" />
 
       {/* ───────── 首屏 ───────── */}
-      <section id="top" className="relative isolate flex min-h-dvh items-center overflow-hidden border-b border-line">
+      <section id="top" className="pd-home-hero relative isolate flex min-h-dvh items-center overflow-hidden border-b border-line">
         <VerticalParticles className="absolute inset-y-0 right-0 -z-10 h-full w-full opacity-35 sm:opacity-65 lg:w-[66%] lg:opacity-100 [mask-image:linear-gradient(90deg,transparent,#000_28%)]" />
         <div className="mx-auto w-full max-w-7xl px-4 pt-28 pb-28 sm:px-6">
           <div className="max-w-2xl">

@@ -19,6 +19,7 @@ services:
       PORT: "3000"
       WEB_DIST: /app/web/dist
       UPLOAD_DIR: /app/server/data/uploads
+      THEME_DIR: /app/server/data/themes
       INCUS_CERT_DIR: /app/server/certs/incus
       AGENT_RELEASE_CACHE_DIR: /app/server/data/agent-release-cache
     ports:
