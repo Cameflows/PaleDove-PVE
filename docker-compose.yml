@@ -20,7 +20,7 @@ services:
       WEB_DIST: /app/web/dist
       UPLOAD_DIR: /app/server/data/uploads
       THEME_DIR: /app/server/data/themes
-      INCUS_CERT_DIR: /app/server/certs/incus
+      PANEL_CERT_DIR: /app/server/certs/panel
       AGENT_RELEASE_CACHE_DIR: /app/server/data/agent-release-cache
     ports:
       - "${PANEL_BIND:-127.0.0.1}:${PANEL_PORT:-3000}:3000"
@@ -29,8 +29,8 @@ services:
     volumes:
       - panel-data:/app/server/data
       - type: bind
-        source: ./server/certs/incus
-        target: /app/server/certs/incus
+        source: ./server/certs/panel
+        target: /app/server/certs/panel
         read_only: true
         bind:
           create_host_path: false

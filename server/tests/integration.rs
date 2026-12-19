@@ -1,0 +1,1751 @@
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use axum::body::Body;
+use axum::http::header::{AUTHORIZATION, CONTENT_TYPE, COOKIE, SET_COOKIE};
+use axum::http::{Method, Request, StatusCode};
+use axum::Router;
+use chrono::Utc;
+use http_body_util::BodyExt;
+use paledove_server::config::AppConfig;
+use paledove_server::crypto::Crypto;
+use paledove_server::db::Db;
+use paledove_server::db_params;
+use paledove_server::jobs::process_task;
+use paledove_server::kv::KvStore;
+use paledove_server::routes::build_router;
+use paledove_server::seed::run_seed;
+use paledove_server::services::admin_init::initialize_admin;
+use paledove_server::services::agent::{
+    body_hash, get_host_report, hmac_hex, issue_agent_install_token, signing_payload,
+};
+use paledove_server::services::models::{change_balance_tx, InstanceRow};
+use paledove_server::services::payments::heleket::{heleket_sign, verify_heleket_webhook};
+use paledove_server::services::spec::nic_rate_mbs;
+use paledove_server::services::themes::render_entry_html;
+use paledove_server::state::AppState;
+use rust_decimal::Decimal;
+use serde_json::{json, Value};
+use tempfile::TempDir;
+use tokio::sync::mpsc;
+use tower::ServiceExt;
+
+struct TestHarness {
+    _dir: TempDir,
+    state: AppState,
+    app: Router,
+    job_rx: mpsc::UnboundedReceiver<i32>,
+}
+
+impl TestHarness {
+    async fn new(seed_demo: bool) -> Self {
+        let dir = TempDir::new().expect("tempdir");
+        let base = dir.path().to_path_buf();
+        let db_path = base.join("test.db");
+        let cfg = Arc::new(AppConfig {
+            node_env: "test".into(),
+            database_url: format!("file:{}", db_path.display()),
+            redis_url: "memory://".into(),
+            app_secret: "test-secret-key-for-paledove-integration-tests-12345".into(),
+            host: "127.0.0.1".into(),
+            port: 0,
+            log_level: "warn".into(),
+            log_format: "pretty".into(),
+            log_requests: false,
+            session_ttl_hours: 24,
+            cookie_secure: false,
+            trust_proxy: false,
+            run_api: true,
+            run_worker: false,
+            panel_url: Some("http://127.0.0.1:3001".into()),
+            base_dir: base.clone(),
+            web_dist: None,
+            upload_dir: base.join("uploads"),
+            theme_directory: base.join("themes"),
+            panel_certificate_directory: base.join("certs"),
+            templates_directory: PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("templates"),
+            agent_binary_directory: base.join("agent-dist"),
+            agent_release_repository: None,
+            agent_release_token: None,
+            agent_release_cache_directory: None,
+            metrics_interval_sec: 60,
+            worker_concurrency: 2,
+            is_prod: false,
+            memory_redis: true,
+            admin_username: "admin".into(),
+            admin_email: "admin@example.com".into(),
+            admin_password: "AdminPassword123!".into(),
+            seed_demo,
+        });
+
+        let db = Db::connect(&cfg).await.expect("connect sqlite");
+        db.init_sqlite_schema().await.expect("init sqlite schema");
+        let kv = KvStore::new_memory_ephemeral();
+        let (job_tx, job_rx) = mpsc::unbounded_channel();
+        let state = AppState::new(cfg, db, kv, job_tx).await;
+        let app = build_router(state.clone());
+
+        Self {
+            _dir: dir,
+            state,
+            app,
+            job_rx,
+        }
+    }
+
+    async fn req_json(
+        &self,
+        method: Method,
+        uri: &str,
+        cookie: Option<&str>,
+        bearer: Option<&str>,
+        body: Option<Value>,
+    ) -> (StatusCode, Option<String>, Value) {
+        let mut builder = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("x-requested-with", "XMLHttpRequest");
+        if let Some(c) = cookie {
+            builder = builder.header(COOKIE, c);
+        }
+        if let Some(b) = bearer {
+            builder = builder.header(AUTHORIZATION, format!("Bearer {b}"));
+        }
+        let req = if let Some(v) = body {
+            builder
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(v.to_string()))
+                .unwrap()
+        } else {
+            builder.body(Body::empty()).unwrap()
+        };
+        let resp = self.app.clone().oneshot(req).await.expect("oneshot");
+        let status = resp.status();
+        let set_cookie = resp
+            .headers()
+            .get_all(SET_COOKIE)
+            .iter()
+            .filter_map(|h| h.to_str().ok())
+            .find(|s| s.starts_with("pd_sid="))
+            .map(|s| s.split(';').next().unwrap_or(s).to_string());
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let val = serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null);
+        (status, set_cookie, val)
+    }
+
+    async fn login(&self, account: &str, password: &str) -> String {
+        let (st, cookie, body) = self
+            .req_json(
+                Method::POST,
+                "/api/auth/login",
+                None,
+                None,
+                Some(json!({ "account": account, "password": password })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::OK, "login failed: {body}");
+        cookie.expect("session cookie")
+    }
+
+    async fn drain_tasks(&mut self) {
+        while let Ok(tid) = self.job_rx.try_recv() {
+            assert!(process_task(&self.state, tid).await, "task {tid} lock busy");
+        }
+    }
+}
+
+#[tokio::test]
+async fn public_endpoints_and_seed_idempotency() {
+    let h = TestHarness::new(true).await;
+    run_seed(&h.state.db, &h.state.config).await.expect("seed 1");
+    // Second run must be completely idempotent
+    run_seed(&h.state.db, &h.state.config).await.expect("seed 2");
+    let init2 = initialize_admin(&h.state.db, &h.state.config)
+        .await
+        .expect("init admin again");
+    assert!(!init2.created);
+
+    let (st, _, health) = h.req_json(Method::GET, "/api/health", None, None, None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(health["ok"], json!(true));
+
+    let (st, _, cfg) = h.req_json(Method::GET, "/api/public/config", None, None, None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(cfg["siteName"], json!("PaleDove"));
+    assert_eq!(cfg["theme"], json!("default"));
+
+    let (st, _, plans) = h.req_json(Method::GET, "/api/public/plans", None, None, None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(plans.as_array().unwrap().len(), 4);
+
+    let (st, _, products) = h.req_json(Method::GET, "/api/public/products", None, None, None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(products.as_array().unwrap().len(), 3);
+
+    let (st, _, images) = h.req_json(Method::GET, "/api/public/images", None, None, None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(images.as_array().unwrap().len(), 15);
+
+    let (st, _, legal) = h.req_json(Method::GET, "/api/public/legal/terms", None, None, None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(legal["content"].is_string());
+
+    let (st, _, docs) = h.req_json(Method::GET, "/api/public/documents", None, None, None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(docs["categories"].is_array());
+
+    let (st, _, theme) = h.req_json(Method::GET, "/api/public/theme", None, None, None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(theme["theme"], json!("default"));
+
+    let (st, _, nf) = h.req_json(Method::GET, "/api/no-such-route", None, None, None).await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    assert_eq!(nf["error"], json!("NOT_FOUND"));
+}
+
+#[tokio::test]
+async fn auth_tokens_ssh_keys_and_admin_settings() {
+    let h = TestHarness::new(true).await;
+    run_seed(&h.state.db, &h.state.config).await.expect("seed");
+
+    // Register new user
+    let (st, reg_cookie, reg_body) = h
+        .req_json(
+            Method::POST,
+            "/api/auth/register",
+            None,
+            None,
+            Some(json!({
+                "email": "alice@example.com",
+                "username": "alice",
+                "password": "Password123!"
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "register: {reg_body}");
+    let cookie = reg_cookie.expect("register cookie");
+
+    let (st, _, me) = h
+        .req_json(Method::GET, "/api/auth/me", Some(&cookie), None, None)
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(me["user"]["username"], json!("alice"));
+
+    // Create API token and authenticate with Bearer
+    let (st, _, tok) = h
+        .req_json(
+            Method::POST,
+            "/api/tokens",
+            Some(&cookie),
+            None,
+            Some(json!({ "name": "ci-token" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "token create: {tok}");
+    let raw_token = tok["token"].as_str().expect("raw token");
+    assert!(raw_token.starts_with("pd_"));
+
+    let (st, _, me_bearer) = h
+        .req_json(Method::GET, "/api/auth/me", None, Some(raw_token), None)
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(me_bearer["user"]["username"], json!("alice"));
+
+    // SSH Key CRUD
+    let (st, _, key) = h
+        .req_json(
+            Method::POST,
+            "/api/ssh-keys",
+            Some(&cookie),
+            None,
+            Some(json!({
+                "name": "laptop",
+                "publicKey": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl alice@laptop"
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "ssh key create: {key}");
+    let key_id = key["id"].as_i64().unwrap();
+    let (st, _, _) = h
+        .req_json(Method::DELETE, &format!("/api/ssh-keys/{key_id}"), Some(&cookie), None, None)
+        .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Admin login, stats, settings update, users list
+    let admin_cookie = h.login("admin", "AdminPassword123!").await;
+    let (st, _, stats) = h
+        .req_json(Method::GET, "/api/admin/stats", Some(&admin_cookie), None, None)
+        .await;
+    assert_eq!(st, StatusCode::OK, "stats: {stats}");
+    assert_eq!(stats["system"]["status"], json!("ok"));
+    assert_eq!(stats["system"]["database"]["kind"], json!("SQLite"));
+
+    let (st, _, updated) = h
+        .req_json(
+            Method::PUT,
+            "/api/admin/settings",
+            Some(&admin_cookie),
+            None,
+            Some(json!({ "siteName": "PaleDove Rust", "marketEnabled": true })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "settings: {updated}");
+    assert_eq!(updated["siteName"], json!("PaleDove Rust"));
+    assert_eq!(updated["marketEnabled"], json!(true));
+
+    let (st, _, users) = h
+        .req_json(Method::GET, "/api/admin/users?q=alice", Some(&admin_cookie), None, None)
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(users["total"], json!(1));
+}
+
+#[tokio::test]
+async fn purchase_mock_pve_lifecycle_and_tickets() {
+    let mut h = TestHarness::new(true).await;
+    run_seed(&h.state.db, &h.state.config).await.expect("seed");
+
+    let demo_cookie = h.login("demo", "demo123456").await;
+
+    // Fetch plans & images
+    let (_, _, plans) = h
+        .req_json(Method::GET, "/api/store/plans", Some(&demo_cookie), None, None)
+        .await;
+    let plan = &plans.as_array().unwrap()[0];
+    let plan_id = plan["id"].as_i64().unwrap();
+    let region = plan["regions"][0].as_str().unwrap().to_string();
+
+    let (_, _, images) = h
+        .req_json(Method::GET, "/api/store/images", Some(&demo_cookie), None, None)
+        .await;
+    let image_id = images.as_array().unwrap()[0]["id"].as_i64().unwrap();
+
+    // Purchase LXC NAT instance -> creates pending invoice
+    let (st, _, inv) = h
+        .req_json(
+            Method::POST,
+            "/api/store/orders",
+            Some(&demo_cookie),
+            None,
+            Some(json!({
+                "planId": plan_id,
+                "region": region,
+                "imageId": image_id,
+                "cycle": "MONTHLY",
+                "hostname": "rust-test-01",
+                "password": "TestPassword123"
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "purchase: {inv}");
+    let inv_id = inv["invoice"]["id"].as_i64().unwrap();
+
+    // Pay invoice with demo balance -> enqueues CREATE task
+    let (st, _, paid) = h
+        .req_json(
+            Method::POST,
+            &format!("/api/invoices/{inv_id}/pay"),
+            Some(&demo_cookie),
+            None,
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "pay invoice: {paid}");
+    let inst_id = paid["invoice"]["instanceId"]
+        .as_i64()
+        .or_else(|| paid["instanceId"].as_i64())
+        .expect("instanceId");
+
+    // Execute queued CREATE task via MockPveClient
+    h.drain_tasks().await;
+
+    let (st, _, inst) = h
+        .req_json(
+            Method::GET,
+            &format!("/api/instances/{inst_id}"),
+            Some(&demo_cookie),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "get instance: {inst}");
+    assert_eq!(inst["status"], json!("RUNNING"));
+    assert!(inst["vmid"].as_i64().is_some());
+
+    // Power STOP -> START
+    let (st, _, _) = h
+        .req_json(
+            Method::POST,
+            &format!("/api/instances/{inst_id}/power"),
+            Some(&demo_cookie),
+            None,
+            Some(json!({ "action": "stop" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    h.drain_tasks().await;
+
+    let (_, _, inst) = h
+        .req_json(
+            Method::GET,
+            &format!("/api/instances/{inst_id}"),
+            Some(&demo_cookie),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(inst["status"], json!("STOPPED"));
+
+    // Snapshot create
+    let (st, _, snap) = h
+        .req_json(
+            Method::POST,
+            &format!("/api/instances/{inst_id}/snapshots"),
+            Some(&demo_cookie),
+            None,
+            Some(json!({ "name": "snap1", "description": "before upgrade" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "snapshot: {snap}");
+    h.drain_tasks().await;
+
+    // Create ticket
+    let (st, _, ticket) = h
+        .req_json(
+            Method::POST,
+            "/api/tickets",
+            Some(&demo_cookie),
+            None,
+            Some(json!({
+                "subject": "Need help with rust backend",
+                "category": "container",
+                "priority": "NORMAL",
+                "content": "Everything is blazingly fast!",
+                "resourceRef": inst_id
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "ticket create: {ticket}");
+    assert!(ticket["id"].as_i64().is_some());
+
+    // Delete instance
+    let (st, _, _) = h
+        .req_json(
+            Method::DELETE,
+            &format!("/api/instances/{inst_id}"),
+            Some(&demo_cookie),
+            None,
+            Some(json!({ "confirm": "rust-test-01" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    h.drain_tasks().await;
+
+    let (st, _, _) = h
+        .req_json(
+            Method::GET,
+            &format!("/api/instances/{inst_id}"),
+            Some(&demo_cookie),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    let db_status = h
+        .state
+        .db
+        .query_one(
+            r#"SELECT "status" FROM "Instance" WHERE "id" = $1"#,
+            db_params![inst_id as i32],
+        )
+        .await
+        .unwrap()
+        .str("status");
+    assert_eq!(db_status, "DELETED");
+}
+
+#[tokio::test]
+async fn agent_hmac_protocol_registration_and_report() {
+    let h = TestHarness::new(true).await;
+    run_seed(&h.state.db, &h.state.config).await.expect("seed");
+
+    let node_row = h
+        .state
+        .db
+        .query_one(r#"SELECT "id" FROM "Node" ORDER BY "id" ASC LIMIT 1"#, db_params![])
+        .await
+        .unwrap();
+    let node_id = node_row.i32("id");
+
+    let (install_tok, _) = issue_agent_install_token(&h.state, node_id)
+        .await
+        .expect("issue install token");
+
+    // Redeem one-time install token via GET /api/agent/install-config
+    let cfg_req = Request::builder()
+        .method(Method::GET)
+        .uri("/api/agent/install-config")
+        .header("x-paledove-install-token", &install_tok)
+        .body(Body::empty())
+        .unwrap();
+    let cfg_resp = h.app.clone().oneshot(cfg_req).await.unwrap();
+    assert_eq!(cfg_resp.status(), StatusCode::OK);
+    let cfg_txt = String::from_utf8(cfg_resp.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
+    let mut parsed_node_id = None;
+    let mut parsed_secret = None;
+    for line in cfg_txt.lines() {
+        if let Some(v) = line.strip_prefix("NODE_ID=") {
+            parsed_node_id = v.trim().parse::<i32>().ok();
+        }
+        if let Some(v) = line.strip_prefix("AGENT_SECRET=") {
+            parsed_secret = Some(v.trim().to_string());
+        }
+    }
+    assert_eq!(parsed_node_id, Some(node_id));
+    let secret = parsed_secret.expect("AGENT_SECRET");
+
+    let admin = h.login("admin", "AdminPassword123!").await;
+    let url = format!("/api/admin/nodes/{node_id}/ksm");
+    let (code, _, _) = h.req_json(Method::PUT, &url, None, None, Some(json!({"mode":"on"}))).await;
+    assert!(!code.is_success());
+    let (code, _, data) = h.req_json(Method::PUT, &url, Some(&admin), None, Some(json!({"mode":"on"}))).await;
+    assert_eq!(code, StatusCode::OK, "{data}");
+    assert_eq!(data["ksmMode"], "on");
+
+    // Signed POST /api/agent/nodes/report
+    let report_body = json!({
+        "version": 3,
+        "release": "0.9.0",
+        "arch": "x86_64",
+        "cpu": 12.5,
+        "capabilities": ["ksm-v1"],
+        "ksm": {"supported":true, "run":0, "savedBytes":8192},
+        "load": [0.15, 0.20, 0.18],
+        "uptime": 3600,
+        "firewall": { "backend": "nftables", "active": true }
+    })
+    .to_string();
+    let ts = Utc::now().timestamp_millis().to_string();
+    let nonce = "testnonce1234567890abcdef";
+    let path = "/api/agent/nodes/report";
+    let sig = hmac_hex(
+        &secret,
+        &signing_payload("POST", path, &ts, nonce, &body_hash(report_body.as_bytes())),
+    );
+
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri(path)
+        .header(CONTENT_TYPE, "application/json")
+        .header("x-paledove-node", node_id.to_string())
+        .header("x-paledove-timestamp", &ts)
+        .header("x-paledove-nonce", nonce)
+        .header("x-paledove-signature", &sig)
+        .body(Body::from(report_body))
+        .unwrap();
+    let resp = h.app.clone().oneshot(req).await.unwrap();
+    let st = resp.status();
+    let has_resp_sig = resp.headers().contains_key("x-paledove-signature");
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    assert_eq!(st, StatusCode::OK, "agent report: {body}");
+    assert!(has_resp_sig, "expected signed agent response");
+    assert_eq!(body["ok"], json!(true));
+    assert!(body["interval"].is_number());
+    assert_eq!(body["ksm"]["enabled"], true);
+    let report = get_host_report(&h.state.kv, node_id).await.unwrap();
+    assert_eq!(report.ksm.unwrap()["savedBytes"], 8192);
+    let (code, _, data) = h.req_json(Method::PUT, &url, Some(&admin), None, Some(json!({"mode":"host"}))).await;
+    assert_eq!(code, StatusCode::OK, "{data}");
+    assert_eq!(data["ksmMode"], "host");
+}
+
+#[tokio::test]
+async fn real_dev_db_readonly_copy_and_secret_decryption_compat() {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let candidates = [
+        manifest_dir.join("data").join("dev.db"),
+        manifest_dir.join("../server/data/dev.db"),
+    ];
+    let Some(src_db) = candidates.into_iter().find(|p| p.is_file()) else {
+        // No dev.db present in CI/clean checkout
+        return;
+    };
+    let env_candidates = [
+        manifest_dir.join(".env"),
+        manifest_dir.join("../server/.env"),
+    ];
+    let app_secret = env_candidates
+        .into_iter()
+        .find(|p| p.is_file())
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .and_then(|raw| {
+            raw.lines().find_map(|line| {
+                let l = line.trim();
+                let val = l.strip_prefix("APP_SECRET=")?;
+                Some(val.trim_matches('"').trim_matches('\'').to_string())
+            })
+        });
+
+    let dir = TempDir::new().expect("tempdir");
+    let dst_db = dir.path().join("dev-copy.db");
+    std::fs::copy(&src_db, &dst_db).expect("copy dev.db");
+
+    let cfg = AppConfig {
+        node_env: "test".into(),
+        database_url: format!("file:{}", dst_db.display()),
+        redis_url: "memory://".into(),
+        app_secret: app_secret.clone().unwrap_or_else(|| "fallback-secret-123456".into()),
+        host: "127.0.0.1".into(),
+        port: 0,
+        log_level: "warn".into(),
+        log_format: "pretty".into(),
+        log_requests: false,
+        session_ttl_hours: 24,
+        cookie_secure: false,
+        trust_proxy: false,
+        run_api: true,
+        run_worker: false,
+        panel_url: None,
+        base_dir: dir.path().to_path_buf(),
+        web_dist: None,
+        upload_dir: dir.path().join("uploads"),
+        theme_directory: dir.path().join("themes"),
+        panel_certificate_directory: dir.path().join("certs"),
+        templates_directory: dir.path().join("templates"),
+        agent_binary_directory: dir.path().join("agent"),
+        agent_release_repository: None,
+        agent_release_token: None,
+        agent_release_cache_directory: None,
+        metrics_interval_sec: 60,
+        worker_concurrency: 2,
+        is_prod: false,
+        memory_redis: true,
+        admin_username: "admin".into(),
+        admin_email: "admin@example.com".into(),
+        admin_password: String::new(),
+        seed_demo: false,
+    };
+
+    let db = Db::connect(&cfg).await.expect("open copied dev.db");
+    db.init_sqlite_schema().await.expect("ensure compat columns");
+
+    let users = db
+        .query_all(r#"SELECT "id", "username", "role", "totpSecretEnc" FROM "User""#, db_params![])
+        .await
+        .expect("query real User table");
+    assert!(!users.is_empty(), "expected at least one user in dev.db");
+
+    let nodes = db
+        .query_all(
+            r#"SELECT "id", "name", "pveTokenSecretEnc", "agentTokenEnc" FROM "Node""#,
+            db_params![],
+        )
+        .await
+        .expect("query real Node table");
+
+    if let Some(secret) = app_secret.filter(|s| s.len() >= 16) {
+        let crypto = Crypto::new(&secret);
+        for u in &users {
+            if let Some(enc) = u.opt_str("totpSecretEnc").filter(|s| s.starts_with("v1:")) {
+                crypto
+                    .decrypt(&enc)
+                    .expect("decrypt existing User.totpSecretEnc");
+            }
+        }
+        for n in &nodes {
+            if let Some(enc) = n.opt_str("pveTokenSecretEnc").filter(|s| s.starts_with("v1:")) {
+                crypto
+                    .decrypt(&enc)
+                    .expect("decrypt existing Node.pveTokenSecretEnc");
+            }
+            if let Some(enc) = n.opt_str("agentTokenEnc").filter(|s| s.starts_with("v1:")) {
+                crypto
+                    .decrypt(&enc)
+                    .expect("decrypt existing Node.agentTokenEnc");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn regression_ssh_keys_string_vpc_member_dto_balance_hydration_and_transfer_cancels_invoices() {
+    let mut h = TestHarness::new(true).await;
+    run_seed(&h.state.db, &h.state.config).await.expect("seed");
+
+    let demo_cookie = h.login("demo", "demo123456").await;
+    let admin_cookie = h.login("admin", "AdminPassword123!").await;
+
+    // Enable VPCs and transfers in site settings so user can create VPC & transfer
+    let (st, _, _) = h
+        .req_json(
+            Method::PUT,
+            "/api/admin/settings",
+            Some(&admin_cookie),
+            None,
+            Some(json!({ "vpcEnabled": true, "transferEnabled": true })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Register recipient user bob
+    let (st, _, reg_bob) = h
+        .req_json(
+            Method::POST,
+            "/api/auth/register",
+            None,
+            None,
+            Some(json!({
+                "email": "bob@example.com",
+                "username": "bob",
+                "password": "Password123!"
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "register bob: {reg_bob}");
+
+    let (_, _, plans) = h
+        .req_json(Method::GET, "/api/store/plans", Some(&demo_cookie), None, None)
+        .await;
+    let plan = &plans.as_array().unwrap()[0];
+    let plan_id = plan["id"].as_i64().unwrap();
+    let region = plan["regions"][0].as_str().unwrap().to_string();
+
+    let (_, _, images) = h
+        .req_json(Method::GET, "/api/store/images", Some(&demo_cookie), None, None)
+        .await;
+    let image_id = images.as_array().unwrap()[0]["id"].as_i64().unwrap();
+
+    // 1) Order with newline-delimited sshKeys String (matching web/src/components/SshKeys.tsx)
+    let ssh_keys_str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl k1@host\nssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl k2@host";
+    let (st, _, inv) = h
+        .req_json(
+            Method::POST,
+            "/api/store/orders",
+            Some(&demo_cookie),
+            None,
+            Some(json!({
+                "planId": plan_id,
+                "region": region,
+                "imageId": image_id,
+                "cycle": "MONTHLY",
+                "hostname": "ssh-vpc-01",
+                "password": "TestPassword123",
+                "sshKeys": ssh_keys_str
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "order with string sshKeys: {inv}");
+    let inv_id = inv["invoice"]["id"].as_i64().unwrap();
+
+    let (st, _, paid) = h
+        .req_json(
+            Method::POST,
+            &format!("/api/invoices/{inv_id}/pay"),
+            Some(&demo_cookie),
+            None,
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "pay invoice: {paid}");
+    let inst_id = paid["invoice"]["instanceId"]
+        .as_i64()
+        .or_else(|| paid["instanceId"].as_i64())
+        .expect("instanceId");
+    h.drain_tasks().await;
+
+    // 2) Verify GET /api/billing/logs hydrates `order` details on PURCHASE log
+    let (st, _, logs) = h
+        .req_json(Method::GET, "/api/billing/logs", Some(&demo_cookie), None, None)
+        .await;
+    assert_eq!(st, StatusCode::OK, "billing logs: {logs}");
+    let purchase_log = logs["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["type"] == json!("PURCHASE"))
+        .expect("PURCHASE balance log");
+    assert_eq!(purchase_log["order"]["hostname"], json!("ssh-vpc-01"));
+    assert_eq!(purchase_log["order"]["cycle"], json!("MONTHLY"));
+
+    // 3) Create VPC and attach instance -> verify VpcMemberDTO uses `instanceId`
+    let inst_row = h
+        .state
+        .db
+        .query_one(
+            r#"SELECT "nodeId" FROM "Instance" WHERE "id" = $1"#,
+            db_params![inst_id as i32],
+        )
+        .await
+        .unwrap();
+    let node_id = inst_row.i32("nodeId");
+
+    let (st, _, vpc) = h
+        .req_json(
+            Method::POST,
+            "/api/vpcs",
+            Some(&demo_cookie),
+            None,
+            Some(json!({ "name": "priv-net", "nodeId": node_id })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "create vpc: {vpc}");
+    let vpc_id = vpc["id"].as_i64().unwrap();
+
+    let (st, _, attached) = h
+        .req_json(
+            Method::POST,
+            &format!("/api/vpcs/{vpc_id}/instances"),
+            Some(&demo_cookie),
+            None,
+            Some(json!({ "instanceId": inst_id })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "attach vpc: {attached}");
+    let members = attached["vpc"]["members"].as_array().expect("vpc members array");
+    assert_eq!(members.len(), 1);
+    assert_eq!(members[0]["instanceId"], json!(inst_id));
+    assert!(members[0].get("id").is_none(), "VpcMemberDTO must expose instanceId, not id");
+
+    // 4) Create a pending RENEW invoice, then transfer instance -> invoice must be CANCELED
+    let (st, _, renew_inv) = h
+        .req_json(
+            Method::POST,
+            &format!("/api/instances/{inst_id}/renew"),
+            Some(&demo_cookie),
+            None,
+            Some(json!({ "periods": 1 })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "create renew invoice: {renew_inv}");
+    let renew_inv_id = renew_inv["invoice"]["id"].as_i64().unwrap();
+
+    let (st, _, xfer) = h
+        .req_json(
+            Method::POST,
+            &format!("/api/instances/{inst_id}/transfer"),
+            Some(&demo_cookie),
+            None,
+            Some(json!({
+                "target": "bob",
+                "mode": "KEEP",
+                "confirm": "ssh-vpc-01"
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "transfer instance: {xfer}");
+
+    let inv_status = h
+        .state
+        .db
+        .query_one(
+            r#"SELECT "status" FROM "Invoice" WHERE "id" = $1"#,
+            db_params![renew_inv_id as i32],
+        )
+        .await
+        .unwrap()
+        .str("status");
+    assert_eq!(inv_status, "CANCELED", "transfer must cancel pending instance invoices");
+
+    // Paying that canceled invoice must fail
+    let (st, _, _) = h
+        .req_json(
+            Method::POST,
+            &format!("/api/invoices/{renew_inv_id}/pay"),
+            Some(&demo_cookie),
+            None,
+            Some(json!({})),
+        )
+        .await;
+    assert_ne!(st, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn regression_agent_report_float_uptime_and_extended_fields() {
+    let h = TestHarness::new(true).await;
+    run_seed(&h.state.db, &h.state.config).await.expect("seed");
+
+    let node_id = h
+        .state
+        .db
+        .query_one(r#"SELECT "id" FROM "Node" ORDER BY "id" ASC LIMIT 1"#, db_params![])
+        .await
+        .unwrap()
+        .i32("id");
+
+    let (install_tok, _) = issue_agent_install_token(&h.state, node_id)
+        .await
+        .expect("issue install token");
+    let cfg_req = Request::builder()
+        .method(Method::GET)
+        .uri("/api/agent/install-config")
+        .header("x-paledove-install-token", &install_tok)
+        .body(Body::empty())
+        .unwrap();
+    let cfg_resp = h.app.clone().oneshot(cfg_req).await.unwrap();
+    assert_eq!(cfg_resp.status(), StatusCode::OK);
+    let cfg_txt =
+        String::from_utf8(cfg_resp.into_body().collect().await.unwrap().to_bytes().to_vec())
+            .unwrap();
+    let secret = cfg_txt
+        .lines()
+        .find_map(|l| l.strip_prefix("AGENT_SECRET=").map(|v| v.trim().to_string()))
+        .expect("AGENT_SECRET");
+
+    let report_body = json!({
+        "version": 3,
+        "release": "1.2.3",
+        "arch": "x86_64",
+        "cpu": 23.456,
+        "cores": 16,
+        "load": [0.42, 0.35, 0.28],
+        "uptime": 12345.67,
+        "disk": { "used": 1000, "total": 5000 },
+        "pve": { "version": "8.3.2", "node": "pve1" },
+        "trafficAccounting": { "active": true, "backend": "nftables" },
+        "firewall": { "backend": "nftables", "active": true }
+    })
+    .to_string();
+    let ts = Utc::now().timestamp_millis().to_string();
+    let nonce = "floatuptimenonce987654321";
+    let path = "/api/agent/nodes/report";
+    let sig = hmac_hex(
+        &secret,
+        &signing_payload("POST", path, &ts, nonce, &body_hash(report_body.as_bytes())),
+    );
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri(path)
+        .header(CONTENT_TYPE, "application/json")
+        .header("x-paledove-node", node_id.to_string())
+        .header("x-paledove-timestamp", &ts)
+        .header("x-paledove-nonce", nonce)
+        .header("x-paledove-signature", &sig)
+        .body(Body::from(report_body))
+        .unwrap();
+    let resp = h.app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let rep = get_host_report(&h.state.kv, node_id)
+        .await
+        .expect("HostReportDTO must deserialize float uptime and extended fields");
+    assert!(rep.online);
+    assert!((rep.uptime - 12345.67).abs() < 1e-6);
+    assert_eq!(rep.cores, Some(16));
+    assert!(rep.disk.is_some());
+    assert!(rep.pve.is_some());
+    assert!(rep.traffic_accounting.is_some());
+}
+
+#[tokio::test]
+async fn regression_themes_manifest_dollar_escape_and_builtin_open_redirect() {
+    let h = TestHarness::new(true).await;
+    run_seed(&h.state.db, &h.state.config).await.expect("seed");
+    let admin_cookie = h.login("admin", "AdminPassword123!").await;
+
+    // 1) Install a theme directory using theme.json (not paledove-theme.json)
+    let theme_dir = h.state.config.theme_directory.join("demo-custom");
+    std::fs::create_dir_all(theme_dir.join("dist")).unwrap();
+    std::fs::write(
+        theme_dir.join("theme.json"),
+        json!({
+            "name": "Demo Custom",
+            "short": "demo-custom",
+            "version": "1.0.0",
+            "areas": ["public"]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        theme_dir.join("dist").join("index.html"),
+        "<!doctype html><html><head><title>PaleDove</title></head><body>Hi</body></html>",
+    )
+    .unwrap();
+
+    let (st, _, themes) = h
+        .req_json(Method::GET, "/api/admin/themes", Some(&admin_cookie), None, None)
+        .await;
+    assert_eq!(st, StatusCode::OK, "list themes: {themes}");
+    let found = themes["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|t| t["short"] == json!("demo-custom"));
+    assert!(found, "theme.json directory must be discovered: {themes}");
+
+    // 2) Render entry HTML with `$1`, `$&`, `$$` in customTitle & customCss -> must NOT regex-expand
+    h.state
+        .settings
+        .set_setting(
+            "themes",
+            json!({
+                "customTitle": "Price $100 $& Deal",
+                "customCss": "body::after { content: '$1 $& $$'; }"
+            }),
+        )
+        .await
+        .unwrap();
+    let rendered = render_entry_html(
+        &h.state,
+        &theme_dir.join("dist").join("index.html"),
+        Some("public"),
+        Some("demo-custom"),
+    )
+    .await
+    .expect("render_entry_html");
+    assert!(
+        rendered.contains("<title>Price $100 $&amp; Deal</title>"),
+        "customTitle dollar patterns corrupted: {rendered}"
+    );
+    assert!(
+        rendered.contains("content: '$1 $& $$';"),
+        "customCss dollar patterns corrupted: {rendered}"
+    );
+
+    // 3) Open redirect protection on /__builtin/
+    let req = Request::builder()
+        .method(Method::GET)
+        .uri("/__builtin/%5Cevil.com")
+        .body(Body::empty())
+        .unwrap();
+    let resp = h.app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::FOUND);
+    let loc = resp
+        .headers()
+        .get(axum::http::header::LOCATION)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert_eq!(loc, "/admin/themes", "backslash open redirect must fall back: {loc}");
+
+    let req2 = Request::builder()
+        .method(Method::GET)
+        .uri("/__builtin///evil.com")
+        .body(Body::empty())
+        .unwrap();
+    let resp2 = h.app.clone().oneshot(req2).await.unwrap();
+    assert_eq!(resp2.status(), StatusCode::FOUND);
+    let loc2 = resp2
+        .headers()
+        .get(axum::http::header::LOCATION)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(
+        loc2.starts_with('/') && !loc2.starts_with("//") && !loc2.contains('\\'),
+        "redirect must be safe same-origin path: {loc2}"
+    );
+}
+
+#[tokio::test]
+async fn regression_aff_logs_admin_negative_balance_and_overdraft_guard() {
+    let h = TestHarness::new(true).await;
+    run_seed(&h.state.db, &h.state.config).await.expect("seed");
+    let admin_cookie = h.login("admin", "AdminPassword123!").await;
+
+    // 1) Admin affiliate logs type whitelist accepts EARN, REVOKE, WITHDRAW
+    for ty in ["EARN", "REVOKE", "WITHDRAW"] {
+        let (st, _, body) = h
+            .req_json(
+                Method::GET,
+                &format!("/api/admin/aff/logs?type={ty}"),
+                Some(&admin_cookie),
+                None,
+                None,
+            )
+            .await;
+        assert_eq!(st, StatusCode::OK, "aff logs type={ty}: {body}");
+    }
+
+    // 2) Register zero-balance user -> user debit fails with 402 & localized message; admin negative adjust succeeds
+    let (st, _, reg) = h
+        .req_json(
+            Method::POST,
+            "/api/auth/register",
+            None,
+            None,
+            Some(json!({
+                "email": "carol@example.com",
+                "username": "carol",
+                "password": "Password123!"
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let carol_id = reg["user"]["id"].as_i64().unwrap() as i32;
+
+    let mut tx = h.state.db.begin().await.unwrap();
+    let err = change_balance_tx(&mut tx, carol_id, Decimal::new(-1000, 2), "PURCHASE", "overdraft")
+        .await
+        .expect_err("user overdraft must fail");
+    let _ = tx.rollback().await;
+    assert_eq!(err.status, StatusCode::PAYMENT_REQUIRED);
+    assert_ne!(err.message, "err.insufficientBalance", "must resolve i18n key");
+
+    let (st, _, adj) = h
+        .req_json(
+            Method::POST,
+            &format!("/api/admin/users/{carol_id}/balance"),
+            Some(&admin_cookie),
+            None,
+            Some(json!({ "amount": "-25.50", "type": "ADJUST", "description": "chargeback" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "admin negative adjust: {adj}");
+    assert_eq!(adj["balance"], json!("-25.50"));
+}
+
+#[test]
+fn regression_heleket_preserve_order_and_unlimited_bandwidth_throttle() {
+    // 1) Heleket webhook verification with keys in non-alphabetical wire order
+    let api_key = "test-heleket-secret-key";
+    let unsigned = r#"{"uuid":"inv-1","order_id":"ord-99","amount":"12.50","currency":"USDT","status":"paid"}"#;
+    let sign = heleket_sign(unsigned, api_key);
+    let wire = format!(
+        r#"{{"uuid":"inv-1","order_id":"ord-99","amount":"12.50","currency":"USDT","status":"paid","sign":"{sign}"}}"#
+    );
+    let parsed: Value = serde_json::from_str(&wire).unwrap();
+    assert!(
+        verify_heleket_webhook(&parsed, api_key),
+        "Heleket webhook signature must preserve JSON key order"
+    );
+
+    // 2) Throttling works even when plan bandwidthOut/bandwidthIn == 0 (unlimited)
+    let mut inst = InstanceRow {
+        id: 1,
+        name: "ct-1".into(),
+        vmid: Some(100),
+        hostname: "ct-1".into(),
+        user_id: 1,
+        plan_id: None,
+        node_id: 1,
+        image_id: None,
+        r#type: "LXC_NAT".into(),
+        status: "RUNNING".into(),
+        suspend_reason: None,
+        suspend_note: None,
+        cpu: 1,
+        cpu_allowance: None,
+        cpu_priority: None,
+        process_limit: None,
+        memory: 512,
+        swap: 0,
+        swap_enabled: false,
+        egress_id: None,
+        disk: 10,
+        disk_read: 0,
+        disk_write: 0,
+        disk_read_iops: 0,
+        disk_write_iops: 0,
+        resource_protection: None,
+        protection_state: Default::default(),
+        bandwidth_in: 0,
+        bandwidth_out: 0,
+        traffic: 100,
+        traffic_mode: "BOTH".into(),
+        over_limit_action: "THROTTLE".into(),
+        throttle_rate: 10,
+        traffic_reset_price: None,
+        port_limit: 10,
+        site_limit: 5,
+        snapshot_limit: 2,
+        storage_pool: None,
+        privileged: false,
+        nesting: false,
+        boot: None,
+        private_ip: None,
+        ipv6: None,
+        public_ipv6: None,
+        ipv6_prefixes: None,
+        mac_address: None,
+        ssh_port: None,
+        root_password: None,
+        traffic_in: 0,
+        traffic_out: 0,
+        traffic_throttled: true,
+        last_rx_counter: 0,
+        last_tx_counter: 0,
+        traffic_counters: None,
+        traffic_anchor_day: 1,
+        traffic_reset_at: Utc::now(),
+        billing_cycle: "MONTHLY".into(),
+        price: Decimal::ZERO,
+        night_renew_price: None,
+        expires_at: Utc::now(),
+        auto_renew: false,
+        vpc_id: None,
+        vpc_ip: None,
+        coupon_id: None,
+        remark: None,
+        last_error: None,
+        provisioned_at: None,
+        last_reinstall_at: None,
+        free_switch_at: None,
+        node_switched_at: None,
+        created_at: Utc::now(),
+        updated_at: Utc::now(),
+        deleted_at: None,
+    };
+    assert_eq!(nic_rate_mbs(&inst), Some(1.25));
+    inst.traffic_throttled = false;
+    assert_eq!(nic_rate_mbs(&inst), None);
+}
+
+#[tokio::test]
+async fn protection_plan_to_mock_pve_and_recovery() {
+    use paledove_server::services::{
+        agent::vm_limits_text,
+        metrics::collect_node,
+        models::{find_instance_by_id, find_node_by_id},
+    };
+    let mut h = TestHarness::new(true).await;
+    run_seed(&h.state.db, &h.state.config).await.unwrap();
+    h.state.db.init_sqlite_schema().await.unwrap();
+    let admin = h.login("admin", "AdminPassword123!").await;
+    let demo = h.login("demo", "demo123456").await;
+    let (_, _, plans) = h
+        .req_json(Method::GET, "/api/store/plans", Some(&demo), None, None)
+        .await;
+    let plan = plans
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["type"] == "KVM_NAT")
+        .unwrap();
+    let id = plan["id"].as_i64().unwrap();
+    let plan_url = format!("/api/admin/plans/{id}");
+    let rule = |limit| {
+        json!({
+            "enabled":true, "threshold":90, "durationMinutes":1, "limit":limit, "recoveryMinutes":30
+        })
+    };
+    let rules = json!({"cpu":rule(20), "disk":rule(5), "network":rule(10)});
+    let (status, _, _) = h
+        .req_json(
+            Method::PATCH,
+            &plan_url,
+            Some(&admin),
+            None,
+            Some(json!({"resourceProtection":rules})),
+        )
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "must have a disk rate baseline"
+    );
+    let (status, _, saved) = h
+        .req_json(
+            Method::PATCH,
+            &plan_url,
+            Some(&admin),
+            None,
+            Some(json!({"diskRead":50, "diskWrite":3, "resourceProtection":rules})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    assert_eq!(saved["resourceProtection"], rules);
+    let image_id = h
+        .state
+        .db
+        .query_one(
+            r#"SELECT "id" FROM "Image" WHERE "forVm" = true LIMIT 1"#,
+            db_params![],
+        )
+        .await
+        .unwrap()
+        .i32("id");
+    let (status, _, invoice) = h
+        .req_json(
+            Method::POST,
+            "/api/store/orders",
+            Some(&demo),
+            None,
+            Some(json!({
+                "planId":id, "region":plan["regions"][0], "imageId":image_id, "cycle":"MONTHLY",
+                "hostname":"auto-protection", "password":"TestPassword123"
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{invoice}");
+    let inv_id = invoice["invoice"]["id"].as_i64().unwrap();
+    let (status, _, paid) = h
+        .req_json(
+            Method::POST,
+            &format!("/api/invoices/{inv_id}/pay"),
+            Some(&demo),
+            None,
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{paid}");
+    let inst_id = paid["invoice"]["instanceId"]
+        .as_i64()
+        .or_else(|| paid["instanceId"].as_i64())
+        .unwrap() as i32;
+    h.drain_tasks().await;
+    let inst = find_instance_by_id(&h.state.db, inst_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(inst.status, "RUNNING", "{:?}", inst.last_error);
+    assert_eq!(inst.resource_protection, Some(rules.clone()));
+    let node = find_node_by_id(&h.state.db, inst.node_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let pve = h.state.pve.get(&node.to_conn()).await;
+    let rf = inst.pve_ref();
+    let mock_key = format!("mock-pve:{}", pve.endpoint());
+    let guest = inst.vmid.unwrap().to_string();
+    let read_json = |key: String| {
+        let kv = h.state.kv.clone();
+        async move { serde_json::from_str::<Value>(&kv.get(&key).await.unwrap().unwrap()).unwrap() }
+    };
+    let mut mock = read_json(mock_key.clone()).await;
+    let vm = &mut mock["guests"][&guest];
+    vm["cpu_ratio"] = json!(0.95);
+    vm["config"]["scsi1"] = json!("local-lvm:vm-data,size=8G,backup=0,iops_wr=100");
+    vm["config"]["net2"] = json!("virtio,bridge=vmbr9,rate=25");
+    h.state.kv.set(&mock_key, &mock.to_string()).await.unwrap();
+    collect_node(&h.state, &node).await.unwrap();
+    let sample_key = format!("protection:sample:{inst_id}");
+    // net2 is a private network. Simulate two consecutive intervals of
+    // public-v1 counters so the rate comes from eth0 alone.
+    let traffic_key = paledove_server::services::agent::host_traffic::host_traffic_key(inst_id);
+    let public_pair = |now: i64, bytes: i64| {
+        let point = |t: i64, tx: i64| json!({
+            "t": t, "name": inst.name,
+            "interfaces": {"eth0": {"generation":"test", "rx":0, "tx":tx}}
+        });
+        json!({
+            "prev": point(now - 10_000, bytes - 125_000_000),
+            "cur": point(now, bytes)
+        }).to_string()
+    };
+    let now = Utc::now().timestamp_millis();
+    let mut first = read_json(sample_key.clone()).await;
+    first["at"] = json!(now - 10_000);
+    h.state.kv.set(&sample_key, &first.to_string()).await.unwrap();
+    h.state.kv.set(&traffic_key, &public_pair(now, 125_000_000)).await.unwrap();
+    collect_node(&h.state, &node).await.unwrap();
+    let mut sample = read_json(sample_key.clone()).await;
+    // Advance one consecutive interval without waiting a minute in real time.
+    let start = Utc::now().timestamp_millis() - 61_000;
+    sample["at"] = json!(start);
+    sample["since"][0] = json!(start);
+    assert!(sample["since"][2].is_number(), "public traffic should start the timer");
+    sample["since"][2] = json!(start);
+    h.state.kv.set(&traffic_key, &public_pair(Utc::now().timestamp_millis(), 250_000_000)).await.unwrap();
+    h.state
+        .kv
+        .set(&sample_key, &sample.to_string())
+        .await
+        .unwrap();
+    mock["guests"][&guest]["disk_read"] = json!(3200_i64 * 1_048_576);
+    h.state.kv.set(&mock_key, &mock.to_string()).await.unwrap();
+    collect_node(&h.state, &node).await.unwrap();
+    let cfg = pve.get_instance(&rf).await.unwrap().config;
+    assert_eq!(cfg["cpulimit"], json!(0.4));
+    assert!(cfg["net0"].as_str().unwrap().contains("rate=1.25"));
+    assert_eq!(cfg["net2"], "virtio,bridge=vmbr9,rate=25");
+    assert!(cfg["scsi0"].as_str().unwrap().contains("mbps_rd=5"));
+    assert_eq!(
+        cfg["scsi1"],
+        "local-lvm:vm-data,size=8G,backup=0,iops_wr=100,mbps_rd=5,mbps_wr=3"
+    );
+    assert!(vm_limits_text(&h.state, &node)
+        .await
+        .unwrap()
+        .contains(" 400000 "));
+    let active = find_instance_by_id(&h.state.db, inst_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(active.cpu_allowance, None);
+    assert_eq!(active.disk_read, 50);
+    assert_eq!(active.bandwidth_out, 100);
+    assert!(active.protection_state.network.is_some());
+    // Remove the transient sample, expire CPU and disk, and disable network via the admin API.
+    h.state.kv.del(&sample_key).await.unwrap();
+    let mut expired = json!(active.protection_state);
+    expired["cpu"]["until"] = json!(1);
+    expired["disk"]["until"] = json!(1);
+    h.state
+        .db
+        .execute(
+            r#"UPDATE "Instance" SET "protectionState"=$1, "trafficThrottled"=true WHERE "id"=$2"#,
+            db_params![expired, inst_id],
+        )
+        .await
+        .unwrap();
+    let mut edited = rules.clone();
+    edited["network"]["enabled"] = json!(false);
+    let (status, _, updated) = h
+        .req_json(
+            Method::PATCH,
+            &format!("/api/admin/instances/{inst_id}"),
+            Some(&admin),
+            None,
+            Some(json!({"resourceProtection":edited})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+    assert_eq!(updated["resourceProtection"], edited);
+    // Refuse a VMID that no longer belongs to this panel instance.
+    let mut mock = read_json(mock_key.clone()).await;
+    let desc = mock["guests"][&guest]["config"]["description"].take();
+    mock["guests"][&guest]["config"]["description"] = json!("paledove-id: 999999");
+    h.state.kv.set(&mock_key, &mock.to_string()).await.unwrap();
+    collect_node(&h.state, &node).await.unwrap();
+    assert_eq!(
+        pve.get_instance(&rf).await.unwrap().config["cpulimit"],
+        json!(0.4)
+    );
+    mock["guests"][&guest]["config"]["description"] = desc;
+    h.state.kv.set(&mock_key, &mock.to_string()).await.unwrap();
+    collect_node(&h.state, &node).await.unwrap();
+    let cfg = pve.get_instance(&rf).await.unwrap().config;
+    assert_eq!(cfg["cpulimit"], json!(0.0));
+    assert!(
+        cfg["net0"].as_str().unwrap().contains("rate=0.25"),
+        "monthly limit retained"
+    );
+    assert!(cfg["scsi0"].as_str().unwrap().contains("mbps_rd=50"));
+    assert!(cfg["scsi1"].as_str().unwrap().contains("mbps_wr=3"));
+    assert!(find_instance_by_id(&h.state.db, inst_id)
+        .await
+        .unwrap()
+        .unwrap()
+        .protection_state
+        .is_empty());
+    assert!(vm_limits_text(&h.state, &node).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn protection_http_metrics_requests_full_qemu_status_only_when_needed() {
+    use axum::{extract::RawQuery, routing::get, Json};
+    use paledove_server::pve::NodeConn;
+    let h = TestHarness::new(false).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let router=Router::new()
+        .route("/api2/json/nodes/pve/lxc",get(||async {Json(json!({"data":[]}))}))
+        .route("/api2/json/nodes/pve/qemu",get(|RawQuery(query):RawQuery|async move {
+            let mut vm=json!({"vmid":104, "cpu":0.93, "status":"running", "netin":42, "netout":72});
+            if query.as_deref()==Some("full=1") {
+                vm["diskread"]=json!(5_000_000_000_i64);
+                vm["diskwrite"]=json!(7_000_000_000_i64);
+                vm["nics"]=json!({
+                    "tap104i0":{"netin":10,"netout":20},
+                    "tap104i1":{"netin":11,"netout":12},
+                    "tap104i2":{"netin":5_000_000_000_i64,"netout":8_000_000_000_i64}
+                });
+            }
+            Json(json!({"data":[vm]}))
+        }))
+        .route("/api2/json/nodes/pve/qemu/104/config",get(||async {
+            Json(json!({"data":{"description":"paledove-id: 4\npaledove-name: vm4","scsi0":"local:disk,size=10G"}}))
+        }));
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let client = h
+        .state
+        .pve
+        .get(&NodeConn {
+            id: 1,
+            endpoint: format!("http://{addr}"),
+            pve_node: "pve".into(),
+            pve_token_id: "test@pve!local".into(),
+            pve_token_secret_enc: None,
+            server_fingerprint: None,
+        })
+        .await;
+    let basic = client.list_metrics(false).await.unwrap();
+    assert_eq!(basic.len(), 1);
+    assert_eq!(basic[0].state.as_ref().unwrap().disk_read_bytes, None);
+    let full = client.list_metrics(true).await.unwrap();
+    assert_eq!(full.len(), 1);
+    let state = full[0].state.as_ref().unwrap();
+    assert_eq!(state.disk_read_bytes, Some(5_000_000_000));
+    assert_eq!(state.disk_write_bytes, Some(7_000_000_000));
+    assert_eq!(state.nic_bytes.as_ref().unwrap()["tap104i0"], [10,20]);
+    assert_eq!(state.nic_bytes.as_ref().unwrap()["tap104i2"], [5_000_000_000,8_000_000_000]);
+    assert_eq!(state.cpu_ratio, Some(0.93));
+    server.abort();
+}
+
+#[tokio::test]
+async fn public_traffic_ignores_vpc_daily_quota_and_bandwidth_cap() {
+    use paledove_server::services::{
+        agent::host_traffic::{
+            host_traffic_key, save_host_traffic, traffic_targets, HostTrafficSample,
+        },
+        metrics::collect_node,
+        models::{find_instance_by_id, find_node_by_id},
+    };
+    let mut h = TestHarness::new(true).await;
+    run_seed(&h.state.db, &h.state.config).await.unwrap();
+    let admin = h.login("admin", "AdminPassword123!").await;
+    let db = &h.state.db;
+    let node_id=db.query_one(r#"SELECT "id" FROM "Node" WHERE "networkMode" IN ('NAT','NAT_IPV6') ORDER BY "id" LIMIT 1"#,db_params![]).await.unwrap().i32("id");
+    let user_id = db
+        .query_one(
+            r#"SELECT "id" FROM "User" WHERE "username"='demo'"#,
+            db_params![],
+        )
+        .await
+        .unwrap()
+        .i32("id");
+    let image_id = db
+        .query_one(
+            r#"SELECT "id" FROM "Image" WHERE "forContainer"=true ORDER BY "id" LIMIT 1"#,
+            db_params![],
+        )
+        .await
+        .unwrap()
+        .i32("id");
+    let (code,_,data)=h.req_json(Method::POST,"/api/admin/instances",Some(&admin),None,Some(json!({
+        "userId":user_id, "nodeId":node_id, "imageId":image_id, "type":"LXC_NAT",
+        "hostname":"vpc-traffic", "bandwidthIn":100,"bandwidthOut":100,"traffic":1,"trafficMode":"BOTH",
+        "expiresAt":(Utc::now()+chrono::Duration::days(5)).to_rfc3339(),
+        "resourceProtection":{"network":{"enabled":true,"threshold":90,"limit":10,"durationMinutes":1,"recoveryMinutes":30}}
+    }))).await;
+    assert_eq!(code, StatusCode::OK, "{data}");
+    let id = data["instanceId"].as_i64().unwrap() as i32;
+    h.drain_tasks().await;
+    let db = &h.state.db;
+    let inst = find_instance_by_id(db, id).await.unwrap().unwrap();
+    assert_eq!(inst.status, "RUNNING", "{:?}", inst.last_error);
+    let vpc = db
+        .query_one(
+            r#"INSERT INTO "Vpc" ("userId","nodeId","name","cidr","network","createdAt")
+        VALUES ($1,$2,'network-test','10.235.77.0/24','vmbr9999',$3) RETURNING "id""#,
+            db_params![user_id, node_id, Utc::now()],
+        )
+        .await
+        .unwrap()
+        .i32("id");
+    db.execute(
+        r#"UPDATE "Instance" SET "vpcId"=$1, "vpcIp"='10.235.77.2' WHERE "id"=$2"#,
+        db_params![vpc, id],
+    )
+    .await
+    .unwrap();
+    let targets = traffic_targets(&h.state, node_id, "pve").await.unwrap();
+    assert!(targets["excludeCidrs"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("10.235.77.0/24")));
+    let sample = |n: i64| -> HostTrafficSample {
+        serde_json::from_value(json!({
+            "name":inst.name,"scope":"public-v1","interfaces":{
+                "eth0":{"generation":"a","rx":n*10,"tx":n*20},
+                "eth1":{"generation":"b","rx":n*3,"tx":n*4},
+                "eth2":{"generation":"c","rx":n*3_000_000_000_i64,"tx":n*2_000_000_000_i64},
+                "net2":{"generation":"d","rx":n*3_000_000_000_i64,"tx":n*2_000_000_000_i64},
+                "total":{"generation":"e","rx":n*3_000_000_000_i64,"tx":n*2_000_000_000_i64}
+            }
+        }))
+        .unwrap()
+    };
+    for n in [1, 2, 2] {
+        save_host_traffic(&h.state, node_id, vec![sample(n)], n * 10000)
+            .await
+            .unwrap();
+    }
+    let updated = find_instance_by_id(db, id).await.unwrap().unwrap();
+    assert_eq!((updated.traffic_in, updated.traffic_out), (13, 24));
+    assert!(!updated.traffic_throttled);
+    let daily = db
+        .query_one(
+            r#"SELECT "rx","tx" FROM "TrafficDaily" WHERE "instanceId"=$1"#,
+            db_params![id],
+        )
+        .await
+        .unwrap();
+    assert_eq!((daily.i64("rx"), daily.i64("tx")), (13, 24));
+    // Agent offline: a large PVE aggregate may be entirely private traffic.
+    h.state.kv.del(&host_traffic_key(id)).await.unwrap();
+    let node = find_node_by_id(db, node_id).await.unwrap().unwrap();
+    let pve = h.state.pve.get(&node.to_conn()).await;
+    let mock_key = format!("mock-pve:{}", pve.endpoint());
+    let read = |key: String| {
+        let kv = h.state.kv.clone();
+        async move { serde_json::from_str::<Value>(&kv.get(&key).await.unwrap().unwrap()).unwrap() }
+    };
+    collect_node(&h.state, &node).await.unwrap();
+    let key = format!("protection:sample:{id}");
+    let mut previous = read(key.clone()).await;
+    previous["at"] = json!(Utc::now().timestamp_millis() - 61_000);
+    h.state.kv.set(&key, &previous.to_string()).await.unwrap();
+    let mut mock = read(mock_key.clone()).await;
+    mock["guests"][inst.vmid.unwrap().to_string()]["rx"] = json!(3_000_000_000_i64);
+    h.state.kv.set(&mock_key, &mock.to_string()).await.unwrap();
+    collect_node(&h.state, &node).await.unwrap();
+    let after = find_instance_by_id(db, id).await.unwrap().unwrap();
+    assert!(after.protection_state.network.is_none());
+    assert_eq!((after.traffic_in, after.traffic_out), (13, 24));
+}
+
+#[tokio::test]
+async fn pve_only_traffic_separates_vpc_and_never_double_charges() {
+    use paledove_server::services::{
+        agent::host_traffic::{save_host_traffic, HostTrafficSample},
+        metrics::collect_node,
+        models::{find_instance_by_id, find_node_by_id},
+    };
+    let mut h = TestHarness::new(true).await;
+    run_seed(&h.state.db, &h.state.config).await.unwrap();
+    let admin = h.login("admin", "AdminPassword123!").await;
+    let db = &h.state.db;
+    let node_id = db
+        .query_one(
+            r#"SELECT "id" FROM "Node" WHERE "networkMode"='NAT' LIMIT 1"#,
+            db_params![],
+        )
+        .await
+        .unwrap()
+        .i32("id");
+    let user_id = db
+        .query_one(
+            r#"SELECT "id" FROM "User" WHERE "username"='demo'"#,
+            db_params![],
+        )
+        .await
+        .unwrap()
+        .i32("id");
+    let image_id = db
+        .query_one(
+            r#"SELECT "id" FROM "Image" WHERE "forVm"=true LIMIT 1"#,
+            db_params![],
+        )
+        .await
+        .unwrap()
+        .i32("id");
+    let url = format!("/api/admin/nodes/{node_id}/traffic-source");
+    let (bad, _, _) = h
+        .req_json(
+            Method::PUT,
+            &url,
+            Some(&admin),
+            None,
+            Some(json!({"source":"total"})),
+        )
+        .await;
+    assert_eq!(bad, StatusCode::BAD_REQUEST);
+    let (code, _, v) = h
+        .req_json(
+            Method::PUT,
+            &url,
+            Some(&admin),
+            None,
+            Some(json!({"source":"pve"})),
+        )
+        .await;
+    assert_eq!(code, StatusCode::OK, "{v}");
+    let (code,_,data)=h.req_json(Method::POST,"/api/admin/instances",Some(&admin),None,Some(json!({
+        "userId":user_id,"nodeId":node_id,"imageId":image_id,"type":"KVM_NAT","trafficMode":"BOTH",
+        "hostname":"native-traffic","bandwidthIn":100,"bandwidthOut":100,"traffic":1,
+        "expiresAt":(Utc::now()+chrono::Duration::days(5)).to_rfc3339(),
+        "resourceProtection":{"network":{"enabled":true,"threshold":90,"limit":10,"durationMinutes":1,"recoveryMinutes":30}}
+    }))).await;
+    assert_eq!(code, StatusCode::OK, "{data}");
+    let id = data["instanceId"].as_i64().unwrap() as i32;
+    h.drain_tasks().await;
+    let db = &h.state.db;
+    let inst = find_instance_by_id(db, id).await.unwrap().unwrap();
+    let node = find_node_by_id(db, node_id).await.unwrap().unwrap();
+    assert_eq!(node.traffic_source, "pve");
+    let pve = h.state.pve.get(&node.to_conn()).await;
+    let key = format!("mock-pve:{}", pve.endpoint());
+    let vmid = inst.vmid.unwrap();
+    let mut mock =
+        serde_json::from_str::<Value>(&h.state.kv.get(&key).await.unwrap().unwrap()).unwrap();
+    let guest = &mut mock["guests"][vmid.to_string()];
+    guest["config"]["net1"] = json!("virtio,bridge=vmbr0");
+    guest["config"]["net2"] = json!("virtio,bridge=vmbr1001");
+    let nics = |rx: i64, tx: i64, private: i64| {
+        json!({
+            (format!("tap{vmid}i0")):[rx,tx],
+            (format!("tap{vmid}i1")):[rx/2,tx/2],
+            (format!("tap{vmid}i2")):[private,private],
+            "tap999999i0":[private,private]
+        })
+    };
+    let sample = |data: Value| {
+        let kv = h.state.kv.clone();
+        let key = key.clone();
+        let state = h.state.clone();
+        let node = node.clone();
+        async move {
+            kv.set(&key, &data.to_string()).await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(4)).await;
+            collect_node(&state, &node).await.unwrap();
+            find_instance_by_id(&state.db, id).await.unwrap().unwrap()
+        }
+    };
+    mock["guests"][vmid.to_string()]["nic_bytes"] = nics(1000, 2000, 5000);
+    let first = sample(mock.clone()).await;
+    assert_eq!((first.traffic_in, first.traffic_out), (0, 0));
+    mock["guests"][vmid.to_string()]["rx"] = json!(60_000_000_000_i64);
+    mock["guests"][vmid.to_string()]["nic_bytes"] = nics(1000, 2000, 60_000_000_000);
+    let private = sample(mock.clone()).await;
+    assert_eq!((private.traffic_in, private.traffic_out), (0, 0));
+    assert!(!private.traffic_throttled);
+    mock["guests"][vmid.to_string()]["nic_bytes"] = nics(1200, 2400, 90_000_000_000);
+    let public = sample(mock.clone()).await;
+    assert_eq!((public.traffic_in, public.traffic_out), (300, 600));
+    let agent:HostTrafficSample=serde_json::from_value(json!({
+        "name":inst.name,"scope":"public-v1","interfaces":{"eth0":{"generation":"a","rx":8888,"tx":9999}}
+    })).unwrap();
+    save_host_traffic(
+        &h.state,
+        node_id,
+        vec![agent],
+        Utc::now().timestamp_millis() + 1000,
+    )
+    .await
+    .unwrap();
+    let same = sample(mock.clone()).await;
+    assert_eq!((same.traffic_in, same.traffic_out), (300, 600));
+    mock["guests"][vmid.to_string()]["nic_bytes"] = Value::Null;
+    let paused = sample(mock.clone()).await;
+    assert_eq!(paused.traffic_in, 300);
+    let (_, _, res) = h
+        .req_json(
+            Method::GET,
+            &format!("/api/admin/nodes/{node_id}/resources"),
+            Some(&admin),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(res["trafficSource"], "pve", "{res}");
+    assert_eq!(res["trafficPaused"], json!([id]));
+    mock["guests"][vmid.to_string()]["nic_bytes"] = nics(9000, 12000, 120_000_000_000);
+    let resumed = sample(mock.clone()).await;
+    assert_eq!((resumed.traffic_in, resumed.traffic_out), (300, 600));
+    mock["guests"][vmid.to_string()]["nic_bytes"] = nics(10, 10, 130_000_000_000);
+    let reset = sample(mock.clone()).await;
+    assert_eq!((reset.traffic_in, reset.traffic_out), (300, 600));
+    let daily = db
+        .query_one(
+            r#"SELECT "rx","tx" FROM "TrafficDaily" WHERE "instanceId"=$1"#,
+            db_params![id],
+        )
+        .await
+        .unwrap();
+    assert_eq!((daily.i64("rx"), daily.i64("tx")), (300, 600));
+    let (code, _, _) = h
+        .req_json(
+            Method::PUT,
+            &url,
+            Some(&admin),
+            None,
+            Some(json!({"source":"agent"})),
+        )
+        .await;
+    assert_eq!(code, StatusCode::OK);
+    let switched = find_instance_by_id(db, id).await.unwrap().unwrap();
+    assert!(switched.traffic_counters.is_none());
+    assert_eq!((switched.traffic_in, switched.traffic_out), (300, 600));
+}

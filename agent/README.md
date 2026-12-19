@@ -2,13 +2,16 @@
 
 常驻在宿主机上的 Agent（Go，只用标准库）：
 
-- 每 10 秒（间隔由面板回复下发）上报宿主机实时状态：CPU 使用率与核心数、内存、SWAP、根分区、负载、进程数、运行时长、系统与内核版本，以及 Incus 检测（本地 unix socket 是否可用、版本）。
-- 每 30 秒从面板拉取虚拟机的 CPU 限制，把 QEMU 进程放入 systemd scope（`paledove-vm-<实例名>.scope`）并设置 CPUQuota / CPUWeight；面板取消限制后自动解除。
+- 每 10 秒（间隔由面板回复下发）上报宿主机实时状态：CPU 使用率与核心数、内存、SWAP、根分区、负载、进程数、运行时长、系统与内核版本，以及 Proxmox VE 检测（节点名、版本与可用性）。
+- 每 30 秒从面板拉取虚拟机的 CPU 限制，把 QEMU 进程放入 systemd scope（`paledove-vm-<VMID>.scope`）并设置 CPUQuota / CPUWeight；面板取消限制后自动解除。
 - 按面板下发的升级指令自动升级。
 - 节点测试（宿主机设置中启用后）：每小时向内置的国内 31 个省份 × 三网共 93 个目标发送 ICMP Ping（每个目标 4 次，取平均延迟与丢包率；没有原始套接字权限时退回 TCP 连接测速），结果展示在购买页「节点测试」。
-- 实例资源上报（0.5.0 起，能力 `instance-stats`）：实例管理页面打开期间，每 3 秒通过本机 Incus 读取该实例的实时状态并上报，页面显示「Agent 上报」。
-- 宿主机侧实例流量（0.8.3 起，能力 `public-traffic-v1`）：每次心跳读取受管实例 eth0 / eth1 对应 veth / tap 的公网计数，排除内网通信，无需打开实例页面，也不依赖虚拟机内的 incus-agent。
-- SSH 备用执行（0.8.0 起，能力 `guest-exec`）：Incus 无法联系虚拟机内 Agent 时，面板下发有期限的签名任务，由宿主机通过 SSH 执行；需要 OpenSSH 客户端、实例允许 root 密码登录且保存的密码有效。
+- 实例资源上报（0.5.0 起，能力 `instance-stats`）：实例管理页面打开期间，每 3 秒通过本机 Proxmox VE（`pvesh`）读取该实例的实时状态并上报，页面显示「Agent 上报」。
+- NAT 端口映射同步（0.9.0 起，能力 `portmap`）：版本变化时拉取该节点全部有效 NAT 端口映射，原子刷新独立 nftables 表 `inet paledove_nat`（IPv4 DNAT + MASQUERADE + 回环）并按需维护 IPv6→IPv4 端口转发监听器。
+- KSM 内存合并（能力 `ksm-v1`）在节点详情的「宿主机状态」中设置。默认由宿主机管理。选择开启或停止扫描后，Agent 在收到签名有效的心跳回复时将 `/sys/kernel/mm/ksm/run` 调整为 1 或 0。停止扫描会保留已合并的内存页，切回宿主机管理会停止写入并保留当前值。如果已有 ksmtuned 管理扫描策略，建议保持宿主机管理模式。页面按 `pages_sharing × 系统页大小` 估算节省的内存，不扣除 KSM 自身开销。
+- 宿主机侧实例流量（0.8.3 起，能力 `public-traffic-v1`）：每次心跳读取受管实例 eth0 / eth1 对应 `veth<vmid>i*` / `tap<vmid>i*` 的公网计数，排除内网通信，无需打开实例页面，也不依赖虚拟机内的 Guest Agent。
+  面板会将节点上各 VPC 的完整网段加入排除列表。VPC 专用的 eth2 / net2 不计入日用量或月额度。当公网计数不可用时，挂载 VPC 的实例会暂停公网带宽超标判定，已有临时限速仍会按时恢复。
+- 宿主机命令执行（0.8.0 起，能力 `guest-exec`）：LXC 容器通过 `pct exec` 执行，KVM 虚拟机在 QEMU Guest Agent 离线时通过 SSH 备用通道执行；均在校验 `/etc/pve/local` 中的 `paledove-id` 后才运行。
 - 智能分流依赖修复（0.8.1 起）：安装脚本补齐 `ip`、`iptables`、`wg`；已有宿主机首次启用出口时，Agent 检查并通过系统包管理器补装缺少的依赖。WireGuard 只安装 `wireguard-tools`，不替换内核或使用 `wg-quick` 修改宿主机默认路由。失败配置每分钟重试，包安装失败后 5 分钟内不重复安装；手动补装依赖会在下一轮重试中识别。
 
 ## 生成策略：一次性安装令牌
@@ -58,6 +61,14 @@ HMAC-SHA256(AGENT_SECRET, "方法\n路径(含查询参数)\n毫秒时间戳\n随
 3. 写到同目录临时文件，备份旧版本为 `.bak` 后原子替换，退出进程，由 systemd（`Restart=always`）以新版本启动；
 4. 升级失败的版本一小时内不再重试。
 
+## 心跳采集开销
+
+Agent 成功执行 `pveversion` 后复用检测结果 60 秒，期间版本或可用性的变化会延迟到下次探测才反映到面板。失败时下一轮心跳重试。节点名、资源和流量计数每轮重新读取。
+
+启用 Agent 公网计费时，首次同步会刷新两个地址集合。后续每次采集读取一次 `nft` 表，核对 IPv4 和 IPv6 排除网段及内核中的集合内容。仅在地址变化、集合异常或网卡和计数器需要调整时写入，写后重新读取。无法读取实例配置时暂停本轮计费上报，避免用不完整的地址列表覆盖已有集合。
+
+在 `agent/` 目录执行 `go test ./internal/traffic -run '^$' -bench 'Benchmark(ExclusionPrefixes|StableCollection)$' -benchmem -count=3` 可复测地址处理耗时和每轮模拟的 nft 调用次数。模拟不包含外部进程启动和内核执行时间。
+
 ## 节点测试
 
 面板在上报回复中下发 `ping: { enabled, interval: 3600, hash, runNow }`。Agent 到期（或管理员点了「立即测试」）时在后台：
@@ -71,9 +82,9 @@ HMAC-SHA256(AGENT_SECRET, "方法\n路径(含查询参数)\n毫秒时间戳\n随
 只在有人查看实例时工作，平时不读取、不上报：
 
 1. 实例管理页面查询实时状态时，面板确认宿主机 Agent 在线且上报的能力里有 `instance-stats`，把这个实例记为「正在查看」（20 秒有效，页面每 5 秒刷新一次即续期）；
-2. 下一次心跳回复里带上 `instances: { names, interval: 3 }`（只接受签名有效的回复，名称只允许 Incus 合法字符，最多 20 个）；
-3. Agent 每 3 秒读取 `/1.0/instances/<名称>/state`（使用独立的 Incus 连接），原样签名上报到 `/api/agent/nodes/instance-states`；回复里是续期后的列表，列表为空或 30 秒未续期时停止；
-4. 面板优先使用 12 秒内的 Agent 上报计算实时状态（CPU 与网络速率由相邻两次上报计算），否则仍由面板直接查询 Incus。
+2. 下一次心跳回复里带上 `instances: { names, targets, interval: 3 }`（只接受签名有效的回复，最多 20 个）；
+3. Agent 每 3 秒通过 `pvesh` 读取目标实例状态，签名上报到 `/api/agent/nodes/instance-states`；回复里是续期后的列表，列表为空或 30 秒未续期时停止；
+4. 面板优先使用 12 秒内的 Agent 上报计算实时状态，否则仍由面板直接查询 Proxmox VE API。
 
 ## 目录结构
 
@@ -89,7 +100,8 @@ agent/
     ├── panel/            与面板通信：请求签名、回复签名校验
     ├── logx/             日志小工具（相同提示只记一次）
     ├── hostinfo/         宿主机状态：/proc 中的 CPU、内存、负载、进程，根分区用量
-    ├── incus/            本机 Incus API（unix socket）
+    ├── pve/              本机 Proxmox VE 检测、配置解析、QEMU PID 与 pvesh 状态查询
+    ├── portmap/          NAT 端口映射（nftables inet paledove_nat + IPv6 转发）
     ├── vmlimits/         虚拟机 CPU 限制（systemd scope）
     ├── upgrade/          自动升级
     ├── nodetest/         节点测试（ICMP / TCP Ping）
@@ -113,7 +125,7 @@ agent/
 
 ## 切换机房 IPv4 检测
 
-支持 `ipv4-check` 的 Agent 从签名心跳回复的 `ipv4Checks` 接收即时任务，以实例对外的 IPv4 向国内三网的 6 个目标各发送 2 次 ICMP Echo Request，通过 `/api/agent/nodes/ipv4-check` 签名回传。此功能独立于定时节点测试，实例内无需安装 ping 或依赖 incus-agent。
+支持 `ipv4-check` 的 Agent 从签名心跳回复的 `ipv4Checks` 接收即时任务，以实例对外的 IPv4 向国内三网的 6 个目标各发送 2 次 ICMP Echo Request，通过 `/api/agent/nodes/ipv4-check` 签名回传。此功能独立于定时节点测试，实例内无需安装 ping 或依赖 QEMU Guest Agent。
 
 NAT 绑定宿主机公网地址（云厂商 1:1 NAT 使用默认出口），独立 IPv4 共用上架拨测的 routed / bridged 发包与抓包逻辑，桥接时携带实例 MAC。只允许 ICMP，不回退到 TCP。套接字、DNS 和发送错误按检测故障上报；ICMP 全超时只表示无法判定，不判定为被墙，不触发免费或自动换 IP。独立 IPv4 关机可能影响路由，检测不会自动开关机。
 
@@ -135,7 +147,7 @@ pnpm test:agent         # go test ./...
 
 构建入口为 `./cmd/paledove-agent`，版本通过 `-ldflags "-X github.com/paledove/agent/internal/buildinfo.Version=x.y.z"` 写入（见 [构建脚本](scripts/build.mjs)）。
 
-正式发布：递增 `server/src/shared/products.ts` 的 `HOST_AGENT_RELEASE`，推送到仓库默认分支后，`.github/workflows/agent-release.yml` 自动测试、构建并发布 `agent-v<版本>` Release；已有同名 Release 时不会覆盖。也支持推送匹配版本的标签或手动触发 workflow。配置 `AGENT_RELEASE_REPOSITORY=owner/repo` 后，面板约每 5 分钟检查发布信息，并代理下载已校验二进制，宿主机无需访问 GitHub，面板服务器无需安装 Go 或携带 Agent 构建产物。详见 [发布与下载说明](../docs/AGENT_RELEASE.md)。
+正式发布：同步更新 `server/src/shared.rs` 和 `web/src/shared/products.ts` 的 `HOST_AGENT_RELEASE`，推送到仓库默认分支后，`.github/workflows/agent-release.yml` 自动测试、构建并发布 `agent-v<版本>` Release；已有同名 Release 时不会覆盖。也支持推送匹配版本的标签或手动触发 workflow。配置 `AGENT_RELEASE_REPOSITORY=owner/repo` 后，面板约每 5 分钟检查发布信息，并代理下载已校验二进制，宿主机无需访问 GitHub，面板服务器无需安装 Go 或携带 Agent 构建产物。详见 [发布与下载说明](../docs/AGENT_RELEASE.md)。
 
 本地开发未设置 Release 仓库时，执行 `pnpm build:agent` 即可提供本地文件；此模式的 `AGENT_DIST` 相对路径始终以 `server` 为基准。面板构建命令 `pnpm build` 不再构建 Agent。上报协议版本为 `HOST_AGENT_VERSION`（Go 版为 3）。
 

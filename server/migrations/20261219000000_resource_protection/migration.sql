@@ -1,0 +1,3 @@
+ALTER TABLE "Plan" ADD COLUMN IF NOT EXISTS "resourceProtection" JSONB;
+ALTER TABLE "Instance" ADD COLUMN IF NOT EXISTS "resourceProtection" JSONB;
+ALTER TABLE "Instance" ADD COLUMN IF NOT EXISTS "protectionState" JSONB;

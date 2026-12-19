@@ -137,7 +137,7 @@ func TestEgressDisableTearsDown(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.cmds = nil
-	f.outputs = map[string]string{"ip -o link show": "1: lo: <LOOPBACK>\n2: eth0: <UP>\n9: pdwg1: <POINTOPOINT>\n10: incusbr0: <UP>\n"}
+	f.outputs = map[string]string{"ip -o link show": "1: lo: <LOOPBACK>\n2: eth0: <UP>\n9: pdwg1: <POINTOPOINT>\n10: vmbr1: <UP>\n"}
 	if err := m.apply(&egressConfig{Version: 4, Enabled: false}); err != nil {
 		t.Fatal(err)
 	}
@@ -145,7 +145,7 @@ func TestEgressDisableTearsDown(t *testing.T) {
 	f.has(t, "iptables -t nat -X PDEGRESS-PRE")
 	f.has(t, "iptables -t nat -X PDEGRESS-POST")
 	for _, c := range f.cmds {
-		if strings.Contains(c, "del dev eth0") || strings.Contains(c, "del dev incusbr0") {
+		if strings.Contains(c, "del dev eth0") || strings.Contains(c, "del dev vmbr1") {
 			t.Fatalf("touched foreign interface: %q", c)
 		}
 	}

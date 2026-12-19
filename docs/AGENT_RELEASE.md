@@ -7,7 +7,7 @@ Agent 通过 GitHub Release 分发，面板代理下载并缓存，宿主机只�
 在 `server/.env` 设置：
 
 ```dotenv
-AGENT_RELEASE_REPOSITORY=你的GitHub用户名/本项目仓库名
+AGENT_RELEASE_REPOSITORY=Cameflows/PaleDove-PVE
 # 私有仓库或需要提高 GitHub API 配额时填写，令牌需有读取仓库 Release 的权限
 AGENT_RELEASE_TOKEN=
 # 可选；相对路径以 server 为基准，建议容器部署时使用可写挂载目录
@@ -18,15 +18,15 @@ AGENT_RELEASE_TOKEN=
 
 ## 发布新版本
 
-1. 修改 `server/src/shared/products.ts` 中的 `HOST_AGENT_RELEASE`。
+1. 更新 `server/src/shared.rs` 和 `web/src/shared/products.ts` 中的 `HOST_AGENT_RELEASE`。本地构建和发布流程都从 Rust 常量读取版本号。
 2. 推送到仓库默认分支，GitHub Actions 的 `Agent Build and Release` 自动运行测试并交叉编译。也可推送 `agent-v<版本>` 标签或在默认分支手动触发 workflow。
 3. 构建成功后创建同名 Release，附带以下文件；已有同名 Release 时跳过，更新须使用新版本号。
 
 ```text
-tag: agent-v0.8.3
+tag: agent-v0.0.1
 assets:
-  paledove-agent-x86_64-v0.8.3
-  paledove-agent-aarch64-v0.8.3
+  paledove-agent-x86_64-v0.0.1
+  paledove-agent-aarch64-v0.0.1
   SHA256SUMS
   manifest.json
 ```

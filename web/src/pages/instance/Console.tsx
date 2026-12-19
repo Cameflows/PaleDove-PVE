@@ -6,6 +6,7 @@ import { Button } from '@/components/ui/button';
 import { Card } from '@/components/ui/misc';
 import { useInstanceApiPath, useMarketLocked, type AnyInstance } from '@/hooks/instances';
 import { useI18n } from '@/i18n';
+import { api } from '@/lib/api';
 import { cn } from '@/lib/cn';
 import { TerminalSettings, WebTerminal, type TerminalHandle, type TerminalStatus } from './Terminal';
 
@@ -48,25 +49,36 @@ export default function Console({ inst }: { inst: AnyInstance }) {
     }
   }, [enabled]);
 
-  // 仅在用户主动点击连接后才建立 VNC 会话
+  // 仅在用户主动点击连接后才向 PVE 申请一次性 VNC 票据并建立 noVNC 会话
   useEffect(() => {
     if (!active || !enabled || effectiveMode !== 'vga' || !display.current) return;
     let disposed = false;
+    let client: RFB | null = null;
     setStatus('connecting');
-    const proto = location.protocol === 'https:' ? 'wss' : 'ws';
-    const client = new RFB(display.current, `${proto}://${location.host}/api${path}/console?type=vga`);
-    client.scaleViewport = true;
-    client.resizeSession = false;
-    client.addEventListener('connect', () => {
-      if (!disposed) setStatus('connected');
-    });
-    client.addEventListener('disconnect', () => {
-      if (!disposed) setStatus('closed');
-    });
-    rfb.current = client;
+    const container = display.current;
+    void (async () => {
+      try {
+        const ticket = await api.post<{ token: string; password: string }>(`${path}/console/vnc`);
+        if (disposed || !container) return;
+        const proto = location.protocol === 'https:' ? 'wss' : 'ws';
+        const url = `${proto}://${location.host}/api${path}/console?type=vga&token=${encodeURIComponent(ticket.token)}`;
+        client = new RFB(container, url, { credentials: { password: ticket.password } });
+        client.scaleViewport = true;
+        client.resizeSession = false;
+        client.addEventListener('connect', () => {
+          if (!disposed) setStatus('connected');
+        });
+        client.addEventListener('disconnect', () => {
+          if (!disposed) setStatus('closed');
+        });
+        rfb.current = client;
+      } catch {
+        if (!disposed) setStatus('closed');
+      }
+    })();
     return () => {
       disposed = true;
-      client.disconnect();
+      client?.disconnect();
       rfb.current = null;
     };
   }, [active, enabled, effectiveMode, nonce, path]);

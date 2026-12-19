@@ -9,11 +9,19 @@ import (
 	"fmt"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 )
 
 const table = "paledove_traffic"
+
+// nft auto-merge 可能把相邻地址合并成区间。分别记录期望网段和写入后实际读到的元素，
+// 每轮同时核对两者，不能只根据面板配置跳过被外部修改的集合。
+type syncedSet struct {
+	prefixes []string
+	elements json.RawMessage
+}
 
 type nftCounter struct {
 	Name    string `json:"name"`
@@ -22,6 +30,7 @@ type nftCounter struct {
 }
 type nftObject struct {
 	Table *struct {
+		Name    string `json:"name"`
 		Comment string `json:"comment"`
 	} `json:"table"`
 	Counter *nftCounter `json:"counter"`
@@ -29,11 +38,21 @@ type nftObject struct {
 		Name string `json:"name"`
 	} `json:"chain"`
 	Set *struct {
-		Name string `json:"name"`
+		Name string          `json:"name"`
+		Elem json.RawMessage `json:"elem"`
 	} `json:"set"`
 }
 type nftState struct {
 	Nftables []nftObject `json:"nftables"`
+}
+
+func (s nftState) elements(name string) (json.RawMessage, bool) {
+	for _, row := range s.Nftables {
+		if row.Set != nil && row.Set.Name == name {
+			return row.Set.Elem, true
+		}
+	}
+	return nil, false
 }
 
 func runNFT(ctx context.Context, input string, args ...string) ([]byte, error) {
@@ -63,39 +82,29 @@ func runNFT(ctx context.Context, input string, args ...string) ([]byte, error) {
 
 func (c *Collector) read(ctx context.Context) (nftState, bool, error) {
 	var state nftState
-	// 不能把权限不足或其他读取错误当成不存在而重置计数器。
-	out, err := c.run(ctx, "", "-j", "list", "tables", "netdev")
+	out, err := c.run(ctx, "", "-j", "list", "table", "netdev", table)
 	if err != nil {
-		return state, false, err
-	}
-	var tables struct {
-		Nftables []struct {
-			Table *struct {
-				Name string `json:"name"`
-			} `json:"table"`
-		} `json:"nftables"`
-	}
-	if err := json.Unmarshal(out, &tables); err != nil {
-		return state, false, err
-	}
-	found := false
-	for _, row := range tables.Nftables {
-		if row.Table != nil && row.Table.Name == table {
-			found = true
+		// 仅在直接读取失败时枚举。必须确认表确实不存在才能创建。
+		if ctx.Err() != nil {
+			return state, false, ctx.Err()
 		}
-	}
-	if !found {
+		list, listErr := c.run(ctx, "", "-j", "list", "tables", "netdev")
+		var tables nftState
+		if listErr != nil || json.Unmarshal(list, &tables) != nil || tables.Nftables == nil {
+			return state, false, err
+		}
+		for _, row := range tables.Nftables {
+			if row.Table != nil && row.Table.Name == table {
+				return state, true, err
+			}
+		}
 		return state, false, nil
-	}
-	out, err = c.run(ctx, "", "-j", "list", "table", "netdev", table)
-	if err != nil {
-		return state, true, err
 	}
 	if err := json.Unmarshal(out, &state); err != nil {
 		return state, true, err
 	}
 	for _, row := range state.Nftables {
-		if row.Table != nil && row.Table.Comment == Scope {
+		if row.Table != nil && row.Table.Name == table && row.Table.Comment == Scope {
 			return state, true, nil
 		}
 	}
@@ -107,11 +116,16 @@ func (c *Collector) collectDevices(ctx context.Context, devices []device, exclud
 	if err != nil {
 		return nil, err
 	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	state, exists, err := c.read(ctx)
 	if err != nil {
 		return nil, err
 	}
-	counters, chains, sets := map[string]nftCounter{}, map[string]bool{}, map[string]bool{}
+	counters, chains := map[string]nftCounter{}, map[string]bool{}
 	for _, row := range state.Nftables {
 		if row.Counter != nil {
 			counters[row.Counter.Name] = *row.Counter
@@ -119,19 +133,22 @@ func (c *Collector) collectDevices(ctx context.Context, devices []device, exclud
 		if row.Chain != nil {
 			chains[row.Chain.Name] = true
 		}
-		if row.Set != nil {
-			sets[row.Set.Name] = true
-		}
 	}
 	var script strings.Builder
 	if !exists {
-		fmt.Fprintf(&script, "add table netdev %s { comment \"%s\"; }\n", table, Scope)
+		fmt.Fprintf(&script, "create table netdev %s { comment \"%s\"; }\n", table, Scope)
 	}
-	for _, set := range []struct {
+	sets := []struct {
 		name, kind string
 		values     []string
-	}{{"internal4", "ipv4_addr", v4}, {"internal6", "ipv6_addr", v6}} {
-		if !sets[set.name] {
+	}{{"internal4", "ipv4_addr", v4}, {"internal6", "ipv6_addr", v6}}
+	for _, set := range sets {
+		current, present := state.elements(set.name)
+		last, synced := c.synced[set.name]
+		if present && synced && slices.Equal(last.prefixes, set.values) && bytes.Equal(last.elements, current) {
+			continue
+		}
+		if !present {
 			fmt.Fprintf(&script, "add set netdev %s %s { type %s; flags interval; auto-merge; }\n", table, set.name, set.kind)
 		}
 		fmt.Fprintf(&script, "flush set netdev %s %s\nadd element netdev %s %s { %s }\n", table, set.name, table, set.name, strings.Join(set.values, ", "))
@@ -199,10 +216,22 @@ func (c *Collector) collectDevices(ctx context.Context, devices []device, exclud
 		if _, err := c.run(ctx, script.String(), "-f", "-"); err != nil {
 			return nil, err
 		}
-		state, _, err = c.read(ctx)
+		state, exists, err = c.read(ctx)
 		if err != nil {
 			return nil, err
 		}
+		if !exists {
+			return nil, fmt.Errorf("写入后未找到公网计费表")
+		}
+		next := make(map[string]syncedSet, len(sets))
+		for _, set := range sets {
+			elements, present := state.elements(set.name)
+			if !present || len(elements) <= 2 || elements[0] != '[' || len(bytes.TrimSpace(elements[1:len(elements)-1])) == 0 {
+				return nil, fmt.Errorf("公网计费排除集合 %s 未就绪", set.name)
+			}
+			next[set.name] = syncedSet{set.values, elements}
+		}
+		c.synced = next
 		counters = map[string]nftCounter{}
 		for _, row := range state.Nftables {
 			if row.Counter != nil {

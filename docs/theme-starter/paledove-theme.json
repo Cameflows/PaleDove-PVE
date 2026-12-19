@@ -37,7 +37,7 @@
         "key": "heroSubtitle",
         "name": { "zh-CN": "首屏副标题", "en": "Hero Subtitle" },
         "type": "string",
-        "default": "基于 Incus 虚拟化架构，秒级交付 LXC 容器与独立 IPv4 KVM 云服务器，内置二手交易市场与实时网络拨测。"
+        "default": "基于 Proxmox VE 虚拟化架构，秒级交付 LXC 容器与独立 IPv4 KVM 云服务器，内置二手交易市场与实时网络拨测。"
       },
       {
         "key": "heroStyle",

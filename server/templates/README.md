@@ -4,15 +4,15 @@
 
 | 文件 | 用途 |
 | --- | --- |
-| `install.sh` | Incus 宿主机安装、存储与网络初始化、防火墙、证书信任及回调 |
-| `install-ui.sh` | Incus 共用的终端交互菜单、存储检查与 RFW 规则参数生成，每次下载嵌入主脚本 |
-| `node-uninstall.sh` | Agent / RFW 独立卸载、Incus 节点清理与二次确认，共用于安装脚本与本地维护命令 |
+| `install.sh` | Proxmox VE 宿主机接入、存储与 NAT 网桥配置、创建 API Token、防火墙、Agent 安装及回调 |
+| `install-ui.sh` | Proxmox VE 共用的终端交互菜单、存储检查与 RFW 规则参数生成，每次下载嵌入主脚本 |
+| `node-uninstall.sh` | Agent / RFW 独立卸载、PaleDove 接入与托管实例清理与二次确认，共用于安装脚本与本地维护命令 |
 | `node-manage.sh` | 不含令牌和证书的本地维护入口，保存至 `/usr/local/sbin/paledove-node`，通过 `/usr/local/bin/paledove` 快捷命令启动 |
 | `caddy.sh` | Caddy 安装、面板证书认证与回调 |
 | `agent-install.sh` | 独立 Agent 安装入口 |
-| `agent-setup.sh` | Incus 与独立 Agent 共用的下载、校验、配置与 systemd 安装函数 |
+| `agent-setup.sh` | 节点脚本与独立 Agent 共用的下载、校验、配置与 systemd 安装函数 |
 
-Agent 安装脚本在校验下载文件后、兑换安装令牌前检查网络依赖，按系统包管理器补装 `iproute2`（RPM 系为 `iproute`）、`iptables`、`wireguard-tools`、`nftables`，并为 systemd 服务设置完整的系统命令 PATH。依赖安装失败会明确提示，Agent 其他功能继续可用；0.8.1 起 Agent 在启用出口时也会按需补装出口依赖并重试失败配置。0.8.3 起公网计费依赖 Linux 5.16+ 与 nftables 1.0.1+，仅升级二进制的旧宿主机需补装 nftables；采集失败时停止累计计费用量，绝不以网卡总量误计内网。
+Agent 安装脚本在校验下载文件后、兑换安装令牌前检查网络依赖，按系统包管理器补装 `iproute2`（RPM 系为 `iproute`）、`iptables`、`wireguard-tools`、`nftables`，并为 systemd 服务设置完整的系统命令 PATH。`nftables` 同时用于公网流量计费（`netdev paledove_traffic`）和 NAT 端口映射（`inet paledove_nat`）。
 
 `@@PALEDOVE_变量名@@` 是面板注入的占位符，`${变量名}` 是 shell 表达式。不要直接执行原始模板，应执行面板生成的下载命令。参数转义和注入由 `src/services/agent/install-script.ts` 与 `src/install-template.ts` 负责；新增占位符时也要更新对应的参数映射。参数映射或后端逻辑发生变动时仍需构建并重启后端。
 
@@ -20,23 +20,13 @@ Agent 安装脚本在校验下载文件后、兑换安装令牌前检查网络�
 
 刷新分为两种操作：
 
-- **重新下载脚本**：读取最新模板。Incus 脚本每次下载还会签发新的 Agent 一次性安装令牌，支持在终端临时选择安装 Agent；之前未使用的 Agent 安装令牌作废。
-- **重新生成命令**：Incus 与 Caddy 签发新的 24 小时安装令牌，旧命令失效。主动打开 Incus「重新安装」时同样签发新令牌；查看 Caddy 命令沿用仍有足够有效期的令牌。Agent 每次生成命令都替换该节点之前的一次性令牌，30 分钟内有效且仅可兑换一次。刷新不会更换已运行 Agent 的密钥，实际兑换令牌时才轮换密钥。
+- **重新下载脚本**：读取最新模板。节点脚本每次下载还会签发新的 Agent 一次性安装令牌，支持在终端临时选择安装 Agent；之前未使用的 Agent 安装令牌作废。
+- **重新生成命令**：节点脚本与 Caddy 签发新的 24 小时安装令牌，旧命令失效。Agent 每次生成命令都替换该节点之前的一次性令牌，30 分钟内有效且仅可兑换一次。刷新不会更换已运行 Agent 的密钥，实际兑换令牌时才轮换密钥。
 
-已经下载到宿主机上的脚本不会自动替换。更新模板后，重新执行面板中的下载命令才能获取新内容；若令牌已经使用或过期，先在面板重新生成命令。
+Caddy 脚本使用面板客户端证书进行 mTLS 认证；客户端证书由开发者管理，文件位于 `server/certs/panel/`（可通过 `PANEL_CERT_DIR` 覆盖）。Proxmox VE 接入本身使用脚本自动创建的专用 API Token（`root@pam!paledove-xxxxxxxx`）与服务端 SSL 证书 SHA-256 指纹固定，不依赖客户端证书。
 
-Caddy 脚本重新执行时保留当前配置中的站点与存储设置，为远程管理创建独立且全新的 `paledove-admin-*` CA，替换远程管理配置并强制重新加载。管理证书由 Caddy 自动续期，不复用旧 `local` CA 的过期签发链，也不删除站点证书或 CA 存储。脚本等待管理接口的服务端证书链校验通过后才回调面板；面板校验该 CA，并在注册和后续站点同步中保留管理 CA、PKI 与存储设置。注册或首次同步失败时保留有效安装令牌，脚本返回失败，可使用同一命令重试。
+节点脚本使用行内彩色终端界面：标题、系统与组件状态、数字菜单、`y/n` 确认及分步配置摘要。通过 `/dev/tty` 读取输入，因此 `curl ... | bash` 也可交互。主菜单同时提供「单独卸载 RFW」「单独卸载 Agent」「卸载 PaleDove 接入及托管实例（保留 Proxmox VE）」。也可传入 `--uninstall-rfw`、`--uninstall-agent` 或 `--uninstall` 直接进入对应确认界面，`--install` 直接进入配置向导。卸载在安装依赖之前执行，`--yes`、`--non-interactive` 和 `PALEDOVE_NONINTERACTIVE=1` 均不能绕过卸载确认。
 
-若出现 `certificate has expired`，先检查面板服务器与宿主机的 `date -u` / `timedatectl`，校准时间，再在宿主机详情的 Caddy 页重新生成并执行安装命令。更新本模板及后端后再获取命令，脚本会使用新管理 CA 重新签发证书链；失败时输出宿主机 UTC 时间、证书有效期及校验原因，并提示查看 `journalctl -u caddy-api`（使用备用服务时为 `paledove-caddy`）。面板客户端证书仍由开发者管理，过期时需要更新 `server/certs/incus/` 下的文件并重新执行安装脚本以更新信任。
+清理节点接入默认取消，需要选择确认并再次输入大写 `YES`。它会停止并删除本机**带有 `paledove-id:` 标记的**受管 LXC 容器与 KVM 虚拟机，撤销面板 API Token，清理 `inet paledove_nat` / `netdev paledove_traffic` nftables 表、Agent、RFW 与 NAT 网桥配置，**保留 Proxmox VE 系统本身、非受管实例、Caddy、UFW 规则与存储池**。
 
-Incus 脚本使用行内彩色终端界面：标题、系统与组件状态、数字菜单、`y/n` 确认及分步配置摘要。不使用蓝底全屏弹窗，也不依赖或安装菜单组件。通过 `/dev/tty` 读取输入，因此 `curl ... | bash` 也可交互。可选项包括 ZFS / Btrfs / LVM thin / dir、镜像文件容量或专用块设备、Agent、RFW、协议规则、GeoIP 黑白名单、访问日志及绑定网卡。协议规则按空格分隔的编号多选；选择「所有入站」时覆盖其他协议选项。
-
-主菜单同时提供「单独卸载 RFW」「单独卸载 Agent」「彻底卸载 Incus 节点」。也可传入 `--uninstall-rfw`、`--uninstall-agent` 或 `--uninstall` 直接进入对应确认界面，`--install` 直接进入安装向导。卸载在安装依赖之前执行，不运行 `apt-get update` 或安装软件包；`--yes`、`--non-interactive` 和 `PALEDOVE_NONINTERACTIVE=1` 均不能绕过卸载确认。
-
-整机卸载默认取消，需要选择确认并再次输入大写 `YES`。它会删除**本机全部 Incus 项目**的容器、虚拟机、镜像、快照、卷、托管网络及存储池，然后卸载 Incus、Agent、RFW，清理本脚本的配置、Incus 数据与日志。卸载前应先在面板停用节点并备份数据。所有 Incus 操作强制使用本机 Unix socket；集群节点、无法连接的 Incus、资源删除失败、服务仍运行或存在残留挂载时停止清理，不强杀进程或强制跨挂载删除。Caddy、UFW 现有规则、通用存储工具和面板数据库记录保留；已移除的 sysctl 配置不会强制重置运行中的内核值。
-
-安装向导确认后会写入本地维护脚本 `/usr/local/sbin/paledove-node`，并创建 `/usr/local/bin/paledove` 快捷入口。执行 `paledove`（非 root 用户使用 `sudo paledove`）即可重新打开节点管理菜单，原有 `paledove-node` 命令继续可用。无需有效安装令牌或面板在线即可查看组件状态或进入卸载菜单。它只包含维护函数，不保存面板证书、节点安装令牌或 Agent 安装令牌。该命令在整机卸载后仍保留，便于重试未完成的清理；需要重新安装时在面板生成新安装命令。已有宿主机需要重新下载并执行新版安装脚本，完成安装向导确认后才会创建快捷入口。
-
-`bash -s -- --text` 关闭菜单颜色；设置 `NO_COLOR` 或使用 `TERM=dumb` 时也自动使用无色菜单。`bash -s -- --yes`（或 `PALEDOVE_NONINTERACTIVE=1`）跳过交互并使用面板预设，RFW 默认启用 1–5 项规则与 CN 黑名单。无终端时必须显式使用无人值守模式。已有同名存储池直接复用；新建块设备池前检查挂载、交换分区和活动映射，并要求输入 `ERASE /dev/设备`。无人值守使用块设备还需设置 `PALEDOVE_ERASE_DEVICE=/dev/设备`。目录池不需要容量，目录留空使用 Incus 默认路径。
-
-最终确认后才安装 Incus、创建存储与配置网络；菜单前仅安装基础依赖。跳过 Agent / RFW 或不启用新规则不会删除已安装组件或停止已有服务。安装完成后回读存储配置和组件状态并回传面板。Agent 安装令牌仅 30 分钟有效，交互或安装耗时过长导致失效时可从面板重新生成独立 Agent 安装命令。
+安装向导确认后会写入本地维护脚本 `/usr/local/sbin/paledove-node`，并创建 `/usr/local/bin/paledove` 快捷入口。执行 `paledove`（非 root 用户使用 `sudo paledove`）即可重新打开节点管理菜单，无需有效安装令牌或面板在线。

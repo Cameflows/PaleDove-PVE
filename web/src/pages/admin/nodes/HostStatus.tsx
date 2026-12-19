@@ -2,9 +2,10 @@
 import { useMutation, useQueryClient, type UseQueryResult } from '@tanstack/react-query';
 import { Download, RefreshCw } from 'lucide-react';
 import { useState, type ReactNode } from 'react';
-import { compareHostAgentReleases, HOST_AGENT_VERSION, type AgentVersionCheckDTO, type HostReportDTO, type NodeDTO, type NodeResourcesDTO } from '../../../shared/index';
+import { compareHostAgentReleases, HOST_AGENT_VERSION, type AgentVersionCheckDTO, type HostReportDTO, type KsmMode, type NodeDTO, type NodeResourcesDTO } from '../../../shared/index';
 import { Button } from '@/components/ui/button';
 import { Modal } from '@/components/ui/dialog';
+import { Select } from '@/components/ui/select';
 import { Alert, Badge, Card, CodeBlock, Empty, Skeleton } from '@/components/ui/misc';
 import { useT, type TFunction } from '@/i18n';
 import { api, errorText } from '@/lib/api';
@@ -121,12 +122,31 @@ function Fact({ label, children }: { label: string; children: ReactNode }) {
 }
 
 /**
- * 宿主机状态卡片：在线状态、Agent 版本与功能、Incus 检测、心跳信息，以及 CPU / 内存 / SWAP / 磁盘 / 负载 / 进程数。
+ * 宿主机状态卡片：在线状态、Agent 版本与功能、Proxmox VE 检测、心跳信息，以及 CPU / 内存 / SWAP / 磁盘 / 负载 / 进程数。
  * 旧版 bash 上报程序只有 CPU、负载与运行时长，其他指标提示升级。
  */
 export function HostStatusCard({ node, res }: { node: NodeDTO; res: UseQueryResult<NodeResourcesDTO> }) {
   const t = useT();
   const qc = useQueryClient();
+  const changeSource = useMutation({
+    mutationFn: (source: NodeResourcesDTO['trafficSource']) =>
+      api.put<Pick<NodeResourcesDTO, 'trafficSource'>>(`/admin/nodes/${node.id}/traffic-source`, { source }),
+    onSuccess: ({ trafficSource }) => {
+      qc.setQueryData<NodeResourcesDTO>(['node-resources', node.id], current => current ? { ...current, trafficSource, trafficPaused: null } : current);
+      toast.success(t('common.saved'));
+      void res.refetch();
+    },
+    onError: error => toast.fromError(error),
+  });
+  const changeKsm = useMutation({
+    mutationFn: (mode: KsmMode) => api.put<{ ksmMode: KsmMode }>(`/admin/nodes/${node.id}/ksm`, { mode }),
+    onSuccess: ({ ksmMode }) => {
+      qc.setQueryData<NodeResourcesDTO>(['node-resources', node.id], current => current ? { ...current, ksmMode } : current);
+      toast.success(t('common.saved'));
+      void res.refetch();
+    },
+    onError: error => toast.fromError(error),
+  });
   const checkVersion = useMutation({
     mutationKey: ['agent-version-check'],
     mutationFn: () => api.post<AgentVersionCheckDTO>('/admin/agent/check-update'),
@@ -139,6 +159,11 @@ export function HostStatusCard({ node, res }: { node: NodeDTO; res: UseQueryResu
   });
   const r = res.data;
   const host: HostReportDTO | null = r?.host ?? null;
+  const native = r?.trafficSource === 'pve';
+  const ksm = host?.ksm;
+  const canManage = host?.online && host.capabilities?.includes('ksm-v1') && ksm?.supported;
+  const ksmMode = r?.ksmMode ?? 'host';
+  const waiting = canManage && ksmMode !== 'host' && ksm?.run !== (ksmMode === 'on' ? 1 : 0);
   const installed = !!r?.agentInstalled;
   const legacy = !!host && host.version < HOST_AGENT_VERSION;
   const latest = r?.agentLatestVersion;
@@ -181,6 +206,65 @@ export function HostStatusCard({ node, res }: { node: NodeDTO; res: UseQueryResu
         </div>
       </div>
 
+      {r && (
+        <div className="flex flex-wrap items-start justify-between gap-3 border-b border-line px-4 py-3 sm:px-5">
+          <div className="min-w-0 flex-1 basis-64 space-y-1">
+            <h4 className="text-sm font-medium text-fg">{t('meter.title')}</h4>
+            <p className="text-xs leading-relaxed text-fg-3">{t(native ? 'meter.nativeHint' : 'meter.agentHint')}</p>
+            {native && (r.trafficPaused == null ? (
+              <p className="text-xs text-fg-3">{t('meter.waiting')}</p>
+            ) : r.trafficPaused.length > 0 ? (
+              <p className="break-words text-xs text-warning-text">{t('meter.paused', { ids: r.trafficPaused.map(id => '#' + id).join(', ') })}</p>
+            ) : <p className="text-xs text-success-text">{t('meter.ready')}</p>)}
+          </div>
+          <Select<NodeResourcesDTO['trafficSource']>
+            aria-label={t('meter.title')}
+            className="w-44 text-xs"
+            value={r.trafficSource ?? 'agent'}
+            disabled={changeSource.isPending}
+            options={[
+              { value: 'agent', label: t('meter.agent'), description: t('meter.agentHint') },
+              { value: 'pve', label: t('meter.native'), description: t('meter.nativeHint') },
+            ]}
+            onChange={source => changeSource.mutate(source)}
+          />
+        </div>
+      )}
+      {r && (
+        <div className="flex flex-wrap items-start justify-between gap-3 border-b border-line bg-surface-2/40 px-4 py-3 sm:px-5">
+          <div className="min-w-0 flex-1 basis-64 space-y-1">
+            <div className="flex flex-wrap items-center gap-2 text-sm">
+              <h4 className="font-medium text-fg">{t('ksm.title')}</h4>
+              <span className={canManage && ksm?.run === 1 ? 'text-success-text' : 'text-fg-3'}>
+                {!host?.online ? t('ksm.offline') : !host.capabilities?.includes('ksm-v1') ? t('ksm.upgrade')
+                  : !ksm?.supported ? t('ksm.unavailable') : ksm.run === 2 ? t('ksm.unmerging')
+                  : ksm.run === 1 ? t('ksm.running') : t('ksm.stopped')}
+              </span>
+              {waiting && !ksm?.error && <span className="text-xs text-warning-text">{t('ksm.waiting')}</span>}
+            </div>
+            {host?.online && ksm?.supported && (
+              <p className="text-xs text-fg-2 tabular-nums">
+                {t('ksm.stats', { bytes: formatBytes(ksm.savedBytes), pages: ksm.pagesSharing, scans: ksm.fullScans })}
+              </p>
+            )}
+            <p className="text-xs leading-relaxed text-fg-3">{t('ksm.hint')}</p>
+            {host?.online && ksm?.error && <p className="break-words text-xs text-danger-text">{ksm.error}</p>}
+          </div>
+          <Select<KsmMode>
+            aria-label={t('ksm.title')}
+            className="w-44 text-xs"
+            value={ksmMode}
+            disabled={changeKsm.isPending || (!canManage && ksmMode === 'host')}
+            options={[
+              { value: 'host', label: t('ksm.host'), description: t('ksm.hostHint') },
+              { value: 'on', label: t('ksm.on'), disabled: !canManage },
+              { value: 'off', label: t('ksm.off'), description: t('ksm.offHint'), disabled: !canManage },
+            ]}
+            onChange={mode => changeKsm.mutate(mode)}
+          />
+        </div>
+      )}
+
       {!r ? (
         <div className="grid gap-3 p-4 sm:grid-cols-2 sm:p-5">
           {Array.from({ length: 6 }, (_, i) => (
@@ -191,13 +275,16 @@ export function HostStatusCard({ node, res }: { node: NodeDTO; res: UseQueryResu
         <Empty title={t('nodeDetail.host.emptyTitle')} description={t('nodeDetail.host.emptyDesc')} />
       ) : !host ? null : (
         <div className="space-y-4 p-4 sm:p-5">
-          {(!host.capabilities?.includes('public-traffic-v1') || !host.trafficAccounting?.ready) && (
+          {!native && host.online && host.capabilities?.includes('public-traffic-v1') && host.trafficAccounting?.ready && (
+            <p className="text-xs text-fg-3">{t('nodeDetail.host.publicOnly')}</p>
+          )}
+          {!native && (!host.capabilities?.includes('public-traffic-v1') || !host.trafficAccounting?.ready) && (
             <Alert tone="warning">
               {t(host.capabilities?.includes('public-traffic-v1') ? 'nodeDetail.host.trafficNotReady' : 'nodeDetail.host.trafficUpgrade')}
               {host.trafficAccounting?.error && <div className="mt-1 break-words text-xs">{host.trafficAccounting.error}</div>}
             </Alert>
           )}
-          {/* 状态行：版本、功能；右侧为 Incus 检测与心跳信息（还没有上报时整块不显示） */}
+          {/* 状态行：版本、功能；右侧为 Proxmox VE 检测与心跳信息（还没有上报时整块不显示） */}
           <div className="flex flex-wrap items-start justify-between gap-x-6 gap-y-3 border-b border-line pb-4">
             <div className="flex min-w-0 flex-wrap items-center gap-1.5">
               <button
@@ -222,12 +309,12 @@ export function HostStatusCard({ node, res }: { node: NodeDTO; res: UseQueryResu
             </div>
             {host && (
               <div className="grid min-w-0 grid-flow-col grid-rows-2 gap-x-8 gap-y-1">
-                <Fact label={t('nodeDetail.host.incus')}>
-                  {host.incus ? (
+                <Fact label={t('nodeDetail.host.pve')}>
+                  {host.pve ? (
                     <>
-                      <span className={host.incus.available ? 'text-success-text' : 'text-danger-text'}>{t(host.incus.available ? 'nodeDetail.host.incusOk' : 'nodeDetail.host.incusBad')}</span>
-                      {host.incus.version && ` ${host.incus.version}`}
-                      {host.incus.socket && <span className="ml-1.5 font-mono text-fg-3">{host.incus.socket}</span>}
+                      <span className={host.pve.available ? 'text-success-text' : 'text-danger-text'}>{t(host.pve.available ? 'nodeDetail.host.pveOk' : 'nodeDetail.host.pveBad')}</span>
+                      {host.pve.version && ` ${host.pve.version}`}
+                      {host.pve.node && <span className="ml-1.5 font-mono text-fg-3">{host.pve.node}</span>}
                     </>
                   ) : (
                     '—'

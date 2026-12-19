@@ -1,6 +1,6 @@
 # Docker 部署
 
-Docker 镜像包含前端页面、HTTP API、后台 Worker、数据库迁移文件及 Incus / Caddy / Agent 安装模板。`docker-compose.yml` **只启动面板**，PostgreSQL 和 Redis 使用已有的外部服务，不会创建数据库或 Redis 容器。
+Docker 镜像采用多阶段构建（Node 构建 `web/dist`、Rust 编译 `paledove-server`、极简 `debian:bookworm-slim` 运行时），包含前端页面、Rust HTTP API / 后台 Worker、PostgreSQL 迁移文件及 PVE / Caddy / Agent 安装模板。`docker-compose.yml` **只启动面板**，PostgreSQL 和 Redis 使用已有的外部服务，不会创建数据库或 Redis 容器。
 
 环境要求：Docker Engine 20.10+、Docker Compose 2.30+、可从面板容器访问的 PostgreSQL 14+ 与 Redis 6+。项目根目录 `.env` 同时供 Compose 读取端口设置和向面板传入环境变量。Compose 2.30 的 `env_file.format: raw` 保留传入应用的变量值中的 `$` 等字符；值直接填写，不添加单引号或双引号。
 
@@ -78,7 +78,7 @@ Agent 默认通过 `AGENT_RELEASE_REPOSITORY=owner/repo` 从本项目的 GitHub 
 
 ## 迁移与升级
 
-默认每次启动先执行 `prisma migrate deploy`，迁移失败时不启动面板。已执行过的迁移不会重复应用，不使用开发环境的 `db push`。多进程部署时，可统一迁移一次，然后把各应用进程的 `DB_MIGRATE=false`。
+默认每次启动先执行 `paledove-server migrate`（兼容 `_prisma_migrations` 表），迁移失败时不启动面板。已执行过的迁移不会重复应用。多进程部署时，可统一迁移一次，然后把各应用进程的 `DB_MIGRATE=false`。
 
 ```bash
 git pull

@@ -1,5 +1,5 @@
 // 构建宿主机 Agent（agent，Go）：交叉编译 linux/amd64 与 linux/arm64 静态二进制到 agent/dist/，
-// 版本号取自 server/src/shared/products.ts 的 HOST_AGENT_RELEASE；--release 额外生成 GitHub Release 资产。
+// 版本号取自 server/src/shared.rs 的 HOST_AGENT_RELEASE；--release 额外生成 GitHub Release 资产。
 // 面板本身独立构建；pnpm build:agent 仅用于本地开发，正式下载由面板代理 GitHub Release。
 import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -13,8 +13,13 @@ const dist = resolve(agentDir, 'dist');
 const required = process.argv.includes('--required');
 const release = process.argv.includes('--release');
 
-const version = /HOST_AGENT_RELEASE = '([^']+)'/.exec(readFileSync(resolve(root, 'server/src/shared/products.ts'), 'utf8'))?.[1];
+const shared = readFileSync(resolve(root, 'server/src/shared.rs'), 'utf8');
+const version = /^pub const HOST_AGENT_RELEASE:\s*&str\s*=\s*"([^"]+)";/m.exec(shared)?.[1];
 if (!version || !/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(version)) throw new Error('Invalid HOST_AGENT_RELEASE');
+if (process.argv.includes('--print-version')) {
+  console.log(version);
+  process.exit(0);
+}
 
 if (spawnSync('go', ['version'], { stdio: 'ignore' }).status !== 0) {
   const msg = '[agent] 未找到 Go，跳过构建宿主机 Agent（安装 Go 1.22+ 后执行 pnpm build:agent）';

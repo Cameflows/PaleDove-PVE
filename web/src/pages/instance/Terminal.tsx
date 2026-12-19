@@ -1,4 +1,4 @@
-// 网页终端：浏览器 ⇄ WebSocket ⇄ Incus exec（root shell）。xterm 体积较大，本文件按需加载
+// 网页终端：浏览器 ⇄ WebSocket ⇄ Proxmox VE termproxy（LXC / KVM 串口终端）。xterm 体积较大，本文件按需加载
 import { ContextMenu } from '@base-ui/react/context-menu';
 import { Popover } from '@base-ui/react/popover';
 import { FitAddon } from '@xterm/addon-fit';

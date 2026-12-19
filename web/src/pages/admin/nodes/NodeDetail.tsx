@@ -10,7 +10,7 @@ import { CaddyStatusBadge, NodeStatusBadge, SiteStatusBadge } from '@/components
 import { Button } from '@/components/ui/button';
 import { useConfirm } from '@/components/ui/confirm';
 import { Modal } from '@/components/ui/dialog';
-import { FormField, Input, InputGroup, Textarea } from '@/components/ui/input';
+import { FormField, Input, Textarea } from '@/components/ui/input';
 import {
   Alert,
   Badge,
@@ -127,7 +127,7 @@ function ReinstallButton({ node }: { node: NodeDTO }) {
   );
 }
 
-/** 测试连接：确认面板证书仍被信任，并同步 Incus 版本与 NAT 网段 */
+/** 测试连接：确认 PVE API Token 有效，并同步 Proxmox VE 版本与 NAT 网段 */
 function TestConnectButton({ node }: { node: NodeDTO }) {
   const t = useT();
   const qc = useQueryClient();
@@ -219,7 +219,7 @@ function ResourceCard({ node }: { node: NodeDTO }) {
   const threads = r?.cpu.cores ?? 0;
   // 只使用在线 Agent 的数据（离线时最后一次上报仍会返回，但不再代表当前状态）
   const host = r?.host?.online ? r.host : null;
-  // CPU：优先使用上报程序的真实使用率，其次是 Incus 提供的负载，最后按实例监控估算
+  // CPU：优先使用上报程序的真实使用率，其次是 PVE 提供的负载，最后按实例监控估算
   const cpuPct = !r
     ? null
     : host
@@ -356,7 +356,7 @@ function BandwidthCard({ node }: { node: NodeDTO }) {
   );
 }
 
-/** 硬件信息（来自 Incus 资源接口） */
+/** 硬件信息（来自 Proxmox VE 节点接口） */
 function HardwareCard({ node }: { node: NodeDTO }) {
   const t = useT();
   const r = useNodeResources(node).data;
@@ -428,7 +428,7 @@ function HardwareCard({ node }: { node: NodeDTO }) {
   }
   return (
     <Card>
-      <CardHeader title={t('nodeDetail.hardware')} icon={<Server />} description={r ? `Incus ${r.serverVersion}` : undefined} />
+      <CardHeader title={t('nodeDetail.hardware')} icon={<Server />} description={r ? `Proxmox VE ${r.serverVersion}` : undefined} />
       <CardBody className="py-3">
         {hw ? (
           <InfoList dense items={items} />
@@ -536,9 +536,11 @@ function ConnectionCard({ node }: { node: NodeDTO }) {
   const t = useT();
   const qc = useQueryClient();
   const invalidate = useNodeInvalidate(node.id);
-  const [token, setToken] = useState('');
+  const [pveNode, setPveNode] = useState(node.pveNode || 'pve');
+  const [tokenId, setTokenId] = useState(node.pveTokenId || '');
+  const [tokenSecret, setTokenSecret] = useState('');
   const installed = node.status !== 'PENDING';
-  // 与资源指标共用缓存，用于显示 Incus 版本与内核
+  // 与资源指标共用缓存，用于显示 Proxmox VE 版本与内核
   const res = useQuery({
     queryKey: ['node-resources', node.id],
     queryFn: () => api.get<NodeResourcesDTO>(`/admin/nodes/${node.id}/resources`),
@@ -546,10 +548,15 @@ function ConnectionCard({ node }: { node: NodeDTO }) {
     refetchInterval: 30_000,
   }).data;
   const connect = useMutation({
-    mutationFn: () => api.post<{ version: string; natCidr: string | null; warnings: string[] }>(`/admin/nodes/${node.id}/connect`, { trustToken: token.trim() || undefined }),
+    mutationFn: () =>
+      api.post<{ version: string; natCidr: string | null; warnings: string[] }>(`/admin/nodes/${node.id}/connect`, {
+        pveNode: pveNode.trim() || undefined,
+        pveTokenId: tokenId.trim() || undefined,
+        pveTokenSecret: tokenSecret.trim() || undefined,
+      }),
     onSuccess: (r) => {
       toast.success(t('nodeDetail.connectOk', { version: r.version }), r.warnings.join('; ') || undefined);
-      setToken('');
+      setTokenSecret('');
       invalidate();
       void qc.invalidateQueries({ queryKey: ['node-resources', node.id] });
     },
@@ -571,6 +578,15 @@ function ConnectionCard({ node }: { node: NodeDTO }) {
           items={[
             { label: t('common.status'), value: <NodeStatusBadge status={node.status} /> },
             { label: t('nodeForm.endpoint'), value: <span className="font-mono text-xs break-all">{node.endpoint || '—'}</span> },
+            { label: t('nodeForm.pveNode'), value: <span className="font-mono text-xs">{node.pveNode || '—'}</span> },
+            {
+              label: t('nodeForm.pveTokenId'),
+              value: node.pveTokenId ? (
+                <span className="font-mono text-xs break-all">{node.pveTokenId}</span>
+              ) : (
+                <span className="text-fg-3">{t('common.notSet')}</span>
+              ),
+            },
             {
               label: t('nodeDetail.fingerprintShort'),
               value: node.serverFingerprint ? (
@@ -582,21 +598,28 @@ function ConnectionCard({ node }: { node: NodeDTO }) {
                 <span className="text-fg-3">{t('nodeDetail.notPinned')}</span>
               ),
             },
-            { label: t('nodeDetail.incusVersion'), value: res ? `${res.serverVersion} · ${t('nodeDetail.kernelShort', { kernel: res.kernel })}` : (node.incusVersion ?? '—') },
+            { label: t('nodeDetail.pveVersion'), value: res ? `${res.serverVersion} · ${t('nodeDetail.kernelShort', { kernel: res.kernel })}` : (node.pveVersion ?? '—') },
             { label: t('nodeDetail.installedAt'), value: formatDate(node.installedAt) },
           ]}
         />
         {node.lastError && node.status !== 'OFFLINE' && <Alert tone="danger">{node.lastError}</Alert>}
         {installed && (
           <details className="group border-t border-line pt-3">
-            <summary className="cursor-pointer text-xs font-medium text-fg-3 select-none hover:text-fg">{t('nodeDetail.trustTokenToggle')}</summary>
-            <div className="mt-3 space-y-2">
-              <FormField description={t('nodeDetail.trustTokenHint')}>
-                <Textarea rows={2} className="font-mono text-xs" value={token} onChange={(e) => setToken(e.target.value)} aria-label={t('nodeForm.trustToken')} />
+            <summary className="cursor-pointer text-xs font-medium text-fg-3 select-none hover:text-fg">{t('nodeDetail.pveTokenToggle')}</summary>
+            <div className="mt-3 space-y-2.5">
+              <p className="text-xs text-fg-3">{t('nodeDetail.pveTokenHint')}</p>
+              <FormField label={t('nodeForm.pveNode')}>
+                <Input className="font-mono text-xs" value={pveNode} onChange={(e) => setPveNode(e.target.value)} placeholder="pve" />
+              </FormField>
+              <FormField label={t('nodeForm.pveTokenId')}>
+                <Input className="font-mono text-xs" value={tokenId} onChange={(e) => setTokenId(e.target.value)} placeholder="root@pam!paledove" />
+              </FormField>
+              <FormField label={t('nodeForm.pveTokenSecret')}>
+                <Input type="password" className="font-mono text-xs" value={tokenSecret} onChange={(e) => setTokenSecret(e.target.value)} placeholder={t('nodeForm.pveTokenSecretPlaceholder')} autoComplete="new-password" />
               </FormField>
               <div className="flex justify-end">
-                <Button size="sm" loading={connect.isPending} disabled={!token.trim()} onClick={() => connect.mutate()}>
-                  {t('nodeDetail.trustTokenSubmit')}
+                <Button size="sm" loading={connect.isPending} disabled={!tokenId.trim() || !tokenSecret.trim()} onClick={() => connect.mutate()}>
+                  {t('nodeDetail.pveTokenSubmit')}
                 </Button>
               </div>
             </div>
@@ -683,39 +706,35 @@ function OverviewTab({ node }: { node: NodeDTO }) {
 }
 
 const DRIVER_DESC: Record<string, MessageKey> = {
-  zfs: 'nodeForm.driver.zfs',
-  btrfs: 'nodeForm.driver.btrfs',
+  zfspool: 'nodeForm.driver.zfspool',
+  lvmthin: 'nodeForm.driver.lvmthin',
   lvm: 'nodeForm.driver.lvm',
+  btrfs: 'nodeForm.driver.btrfs',
   dir: 'nodeForm.driver.dir',
 };
 
-type PoolMode = 'create' | 'import';
 type Driver = (typeof STORAGE_DRIVERS)[number];
-const DRIVER_LABEL: Record<Driver, string> = { zfs: 'ZFS', lvm: 'LVM', btrfs: 'Btrfs', dir: 'DIR' };
-/** 导入已有存储时，各驱动需要填写的底层存储 */
-const IMPORT_SOURCE: Record<Driver, { label: MessageKey; hint: MessageKey; placeholder: string }> = {
-  zfs: { label: 'pools.importZfs', hint: 'pools.importZfsHint', placeholder: 'tank' },
+const DRIVER_LABEL: Record<Driver, string> = { zfspool: 'ZFS', lvmthin: 'LVM-Thin', lvm: 'LVM', btrfs: 'Btrfs', dir: 'DIR' };
+/** 注册已有 Proxmox VE 存储时，各驱动需要填写的底层存储标识 */
+const STORAGE_SOURCE: Record<Driver, { label: MessageKey; hint: MessageKey; placeholder: string; optional?: boolean }> = {
+  zfspool: { label: 'pools.importZfs', hint: 'pools.importZfsHint', placeholder: 'rpool/data' },
+  lvmthin: { label: 'pools.importLvmthin', hint: 'pools.importLvmthinHint', placeholder: 'pve/data' },
   lvm: { label: 'pools.importLvm', hint: 'pools.importLvmHint', placeholder: 'vg0' },
   btrfs: { label: 'pools.importBtrfs', hint: 'pools.importBtrfsHint', placeholder: '/mnt/btrfs' },
-  dir: { label: 'pools.importDir', hint: 'pools.importDirHint', placeholder: '/data/incus' },
+  dir: { label: 'pools.importDir', hint: 'pools.importDirHint', placeholder: '/var/lib/vz-data', optional: true },
 };
 
 /**
- * 创建存储池：新建（格式化物理磁盘或使用 loop 文件），或导入底层已存在、Incus 还不知道的存储；
+ * 添加 Proxmox VE 存储池：将宿主机上已准备好的 ZFS / LVM-Thin / LVM / Btrfs / 目录注册到 PVE；
  * 用途区分实例系统盘（可设为默认存储池）与实例存储盘。
  */
 function CreatePoolDialog({ node, onClose }: { node: NodeDTO; onClose: () => void }) {
   const t = useT();
   const qc = useQueryClient();
-  const [mode, setMode] = useState<PoolMode>('create');
   const [f, setF] = useState({
     name: '',
-    driver: 'zfs' as Driver,
-    loop: false,
+    driver: 'lvmthin' as Driver,
     source: '',
-    /** 容量（GiB），提交时补上单位 */
-    size: '50',
-    poolName: '',
     usage: 'root' as PoolUsage,
     makeDefault: false,
     description: '',
@@ -724,13 +743,10 @@ function CreatePoolDialog({ node, onClose }: { node: NodeDTO; onClose: () => voi
   const create = useMutation({
     mutationFn: () =>
       api.post(`/admin/nodes/${node.id}/storage-pools`, {
-        mode,
+        mode: 'import',
         name: f.name,
         driver: f.driver,
-        loop: mode === 'create' && f.driver !== 'dir' && f.loop,
-        source: f.source || undefined,
-        size: f.loop && Number(f.size) > 0 ? `${Number(f.size)}GiB` : undefined,
-        poolName: mode === 'create' ? f.poolName || undefined : undefined,
+        source: f.source.trim() || undefined,
         usage: f.usage,
         makeDefault: f.usage === 'root' && f.makeDefault,
         description: f.description || undefined,
@@ -744,9 +760,8 @@ function CreatePoolDialog({ node, onClose }: { node: NodeDTO; onClose: () => voi
     onError: (e) => setError(errorText(e)),
   });
   const set = <K extends keyof typeof f>(k: K, v: (typeof f)[K]) => setF({ ...f, [k]: v });
-  const dir = f.driver === 'dir';
-  const needsSource = mode === 'import' || (!dir && !f.loop);
-  const imp = IMPORT_SOURCE[f.driver];
+  const src = STORAGE_SOURCE[f.driver];
+  const needsSource = !src.optional;
   return (
     <Modal
       open
@@ -763,70 +778,24 @@ function CreatePoolDialog({ node, onClose }: { node: NodeDTO; onClose: () => voi
       }
     >
       <div className="space-y-5">
-        <Segmented
-          className="w-full"
-          value={mode}
-          onChange={(m) => {
-            setMode(m);
-            setError(null);
-          }}
-          items={[
-            { value: 'create', label: t('pools.modeCreate') },
-            { value: 'import', label: t('pools.modeImport') },
-          ]}
-        />
-
         {/* 名称与驱动并排；驱动说明只在下拉列表中显示 */}
         <div className="grid gap-4 sm:grid-cols-2">
           <FormField label={t('nodeForm.poolName')} required>
-            <Input value={f.name} onChange={(e) => set('name', e.target.value)} placeholder="default" autoComplete="off" />
+            <Input value={f.name} onChange={(e) => set('name', e.target.value)} placeholder="data-pool" autoComplete="off" />
           </FormField>
           <FormField label={t('pools.driver')}>
             <Select
               aria-label={t('pools.driver')}
               value={f.driver}
-              onChange={(v) => setF({ ...f, driver: v, loop: v === 'dir' ? false : f.loop })}
+              onChange={(v) => setF({ ...f, driver: v })}
               options={STORAGE_DRIVERS.map((d) => ({ value: d, label: DRIVER_LABEL[d], description: t(DRIVER_DESC[d]) }))}
             />
           </FormField>
         </div>
 
-        {mode === 'create' ? (
-          <div className="space-y-3">
-            {dir ? (
-              <FormField label={t('pools.dirPath')}>
-                <Input value={f.source} onChange={(e) => set('source', e.target.value)} className="font-mono text-xs" placeholder={t('pools.dirPathPlaceholder')} />
-              </FormField>
-            ) : f.loop ? (
-              <FormField label={t('nodeForm.size')}>
-                <InputGroup type="number" min={1} step={1} inputMode="numeric" suffix="GiB" value={f.size} onChange={(e) => set('size', e.target.value)} placeholder="50" />
-              </FormField>
-            ) : (
-              <FormField label={t('pools.source')} required description={t('pools.sourceFormatWarn')}>
-                <Input value={f.source} onChange={(e) => set('source', e.target.value)} className="font-mono text-xs" placeholder="/dev/disk/by-id/nvme-xxx" />
-              </FormField>
-            )}
-            <div className="flex flex-wrap items-center gap-x-6 gap-y-3">
-              {!dir && <Checkbox checked={f.loop} onCheckedChange={(v) => set('loop', v)} label={t('pools.useLoop')} />}
-              {(f.driver === 'zfs' || f.driver === 'lvm') && (
-                <div className="flex min-w-0 flex-1 items-center gap-2">
-                  <span className="shrink-0 text-[13px] text-fg-3">{f.driver === 'zfs' ? t('pools.zfsName') : t('pools.lvmName')}</span>
-                  <Input
-                    value={f.poolName}
-                    onChange={(e) => set('poolName', e.target.value)}
-                    className="h-8 font-mono text-xs"
-                    placeholder={t('pools.poolNamePlaceholder')}
-                    aria-label={f.driver === 'zfs' ? t('pools.zfsName') : t('pools.lvmName')}
-                  />
-                </div>
-              )}
-            </div>
-          </div>
-        ) : (
-          <FormField label={t(imp.label)} required description={t(imp.hint)}>
-            <Input value={f.source} onChange={(e) => set('source', e.target.value)} className="font-mono text-xs" placeholder={imp.placeholder} />
-          </FormField>
-        )}
+        <FormField label={t(src.label)} required={needsSource} description={t(src.hint)}>
+          <Input value={f.source} onChange={(e) => set('source', e.target.value)} className="font-mono text-xs" placeholder={src.placeholder} />
+        </FormField>
 
         {/* 用途：两个选项用分段选择，下方一行说明 */}
         <div className="space-y-2 rounded-lg bg-surface-2 p-3">
@@ -1314,7 +1283,7 @@ export default function AdminNodeDetail() {
             <CountryLabel code={node.country} fallback={node.region} />
             {node.description && <span> · {node.description}</span>}
             {node.publicIp && <span className="font-mono"> · {node.publicIp}</span>}
-            {node.incusVersion && <span> · Incus {node.incusVersion}</span>}
+            {node.pveVersion && <span> · Proxmox VE {node.pveVersion}</span>}
             {node.arch && <span className="font-mono"> · {node.arch}</span>}
           </span>
         }

@@ -71,7 +71,7 @@ function buildPayload(v: Partial<Record<NumKey, string>>, clear: Set<string>, se
     else if (filled(k)) out[k] = k === 'trafficResetPrice' ? v[k]!.trim() : Number(v[k]);
   }
   if (filled('price')) out.price = v.price!.trim();
-  // 磁盘读写：按所选单位设置，另一种清零（Incus 每个方向只能设置一种）；0 为不限
+  // 磁盘读写：按所选单位设置，另一种清零（每个方向二选一）；0 为不限
   if (filled('diskRead')) Object.assign(out, units.read === 'MB' ? { diskRead: Number(v.diskRead), diskReadIops: 0 } : { diskRead: 0, diskReadIops: Number(v.diskRead) });
   if (filled('diskWrite')) Object.assign(out, units.write === 'MB' ? { diskWrite: Number(v.diskWrite), diskWriteIops: 0 } : { diskWrite: 0, diskWriteIops: Number(v.diskWrite) });
   if (sel.trafficMode !== KEEP) out.trafficMode = sel.trafficMode;

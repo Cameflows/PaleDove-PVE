@@ -246,6 +246,9 @@ function BasicsCard({ inst }: { inst: AnyInstance }) {
             {inst.name}
           </span>
         </InfoRow>
+        {inst.vmid != null && (
+          <InfoRow label={t('overview.vmid')} value={String(inst.vmid)} />
+        )}
         <InfoRow label={t('overview.image')} mono={false} value={inst.image?.name ?? null} />
         <InfoRow label={t('overview.mode')}>
           <Tag>{L.instanceType[inst.type]}</Tag>
@@ -402,7 +405,7 @@ function UsageCard({ inst }: { inst: AnyInstance }) {
           s ? (
             <>
               <span className={cn('size-1.5 shrink-0 rounded-full', running ? 'animate-pulse bg-success' : 'bg-fg-4')} />
-              {/* 宿主机 Agent 在线时由 Agent 上报，否则由面板直接查询 Incus */}
+              {/* 宿主机 Agent 在线时由 Agent 上报，否则由面板直接查询 Proxmox VE */}
               <span title={s.source === 'agent' ? t('overview.liveAgentHint') : undefined}>{s.source === 'agent' ? t('overview.liveAgent') : t('overview.live')}</span>
             </>
           ) : available ? (

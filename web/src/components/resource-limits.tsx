@@ -1,13 +1,15 @@
-import { CPU_PRIORITY_MAX, isVmType, PROCESS_LIMIT_MIN, type InstanceType, type PlanDTO } from '../shared/index';
+import { CPU_PRIORITY_MAX, isVmType, PROCESS_LIMIT_MIN, type InstanceType, type PlanDTO, type ProtectionState } from '../shared/index';
+import { ProtectionCards, protectionForm, protectionPayload } from './resource-protection';
 import { FormField, Input, InputGroup } from '@/components/ui/input';
 import { Select } from '@/components/ui/select';
 import { useI18n, type MessageKey } from '@/i18n';
 
-/** 磁盘限制的单位：速率（MB/s）或 IOPS，Incus 每个方向只能设置其中一种 */
+/** 磁盘限制的单位：速率（MB/s）或 IOPS，每个方向二选一 */
 export type DiskUnit = 'MB' | 'IOPS';
 
 /** 性能限制字段（套餐、管理员创建实例、实例管理共用），表单中均为字符串，留空表示不限 / 默认 */
 export interface LimitForm {
+  protection: ReturnType<typeof protectionForm>;
   cpuAllowance: string;
   cpuPriority: string;
   processLimit: string;
@@ -17,7 +19,7 @@ export interface LimitForm {
   diskWriteUnit: DiskUnit;
 }
 
-type LimitSource = Pick<PlanDTO, 'cpuAllowance' | 'cpuPriority' | 'processLimit' | 'diskRead' | 'diskWrite' | 'diskReadIops' | 'diskWriteIops'>;
+type LimitSource = Pick<PlanDTO, 'resourceProtection' | 'cpuAllowance' | 'cpuPriority' | 'processLimit' | 'diskRead' | 'diskWrite' | 'diskReadIops' | 'diskWriteIops'>;
 
 const str = (v: number | null | undefined) => (v ? String(v) : '');
 
@@ -28,6 +30,7 @@ export function limitForm(src?: Partial<LimitSource> | null): LimitForm {
   const [diskRead, diskReadUnit] = disk(src?.diskRead, src?.diskReadIops);
   const [diskWrite, diskWriteUnit] = disk(src?.diskWrite, src?.diskWriteIops);
   return {
+    protection: protectionForm(src?.resourceProtection),
     cpuAllowance: str(src?.cpuAllowance),
     // 优先级 0 是有效值
     cpuPriority: src?.cpuPriority === null || src?.cpuPriority === undefined ? '' : String(src.cpuPriority),
@@ -45,6 +48,7 @@ export function limitPayload(f: LimitForm, type: InstanceType) {
   const read = Number(f.diskRead) || 0;
   const write = Number(f.diskWrite) || 0;
   return {
+    resourceProtection: protectionPayload(f.protection, isVmType(type)),
     cpuAllowance: opt(f.cpuAllowance) || null,
     cpuPriority: opt(f.cpuPriority),
     processLimit: isVmType(type) ? null : opt(f.processLimit),
@@ -56,7 +60,7 @@ export function limitPayload(f: LimitForm, type: InstanceType) {
 }
 
 /** 性能限制的输入项（不含外层网格）；hints 为 true 时显示每项的说明 */
-export function LimitFields({ value, onChange, type, hints = true }: { value: LimitForm; onChange: (v: LimitForm) => void; type: InstanceType; hints?: boolean }) {
+export function LimitFields({ value, onChange, type, hints = true, active }: { active?: ProtectionState; value: LimitForm; onChange: (v: LimitForm) => void; type: InstanceType; hints?: boolean }) {
   const { t } = useI18n();
   const vm = isVmType(type);
   const units = [
@@ -95,6 +99,12 @@ export function LimitFields({ value, onChange, type, hints = true }: { value: Li
       {!vm && field('processLimit', 'limits.processLimit', t('limits.unitProcess'), 'limits.processLimitHint', { min: PROCESS_LIMIT_MIN })}
       {diskField('diskRead', 'limits.diskReadLimit')}
       {diskField('diskWrite', 'limits.diskWriteLimit')}
+      <ProtectionCards
+        value={value.protection}
+        vm={vm}
+        active={active}
+        onChange={(protection) => onChange({ ...value, protection })}
+      />
     </>
   );
 }

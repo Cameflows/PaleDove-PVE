@@ -5,7 +5,7 @@ on:
     branches:
       - '**'
     paths:
-      - server/src/shared/products.ts
+      - server/src/shared.rs
     tags:
       - 'agent-v*'
   workflow_dispatch:
@@ -36,7 +36,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          version=$(node --input-type=module -e "import{readFileSync}from'node:fs';console.log(/HOST_AGENT_RELEASE = '([^']+)'/.exec(readFileSync('server/src/shared/products.ts','utf8'))[1])")
+          version=$(node agent/scripts/build.mjs --print-version)
           tag="agent-v${version}"
           if [[ "$GITHUB_REF" == refs/tags/* && "$GITHUB_REF_NAME" != "$tag" ]]; then
             echo 'Tag does not match HOST_AGENT_RELEASE' >&2

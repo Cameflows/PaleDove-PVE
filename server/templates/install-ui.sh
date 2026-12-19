@@ -50,10 +50,10 @@ ui_banner() {
   arch=$(uname -m 2>/dev/null || printf '未知')
   host=$(hostname 2>/dev/null || printf '未知')
   printf '\n  %sPaleDove 节点安装管理%s\n' "$UI_ACCENT" "$UI_RESET" >&9
-  printf '  %sIncus · LXC / KVM Host Setup%s\n' "$UI_DIM" "$UI_RESET" >&9
+  printf '  %sProxmox VE · LXC / KVM Host Setup%s\n' "$UI_DIM" "$UI_RESET" >&9
   ui_section '系统信息'
   printf '  操作系统  :  %s\n  系统架构  :  %s\n  主机名称  :  %s\n' "$os" "$arch" "$host" >&9
-  printf '  Incus     :  %s\n' "$(ui_service_status incus.service incus)" >&9
+  printf '  Proxmox VE:  %s\n' "$(ui_service_status pvedaemon.service pveversion)" >&9
   printf '  Agent     :  %s\n' "$(ui_service_status paledove-agent.service /usr/local/bin/paledove-agent)" >&9
   printf '  RFW       :  %s\n' "$(ui_service_status rfw.service /root/rfw/rfw)" >&9
   ui_divider
@@ -166,57 +166,47 @@ rfw_arguments() {
   case "$logging" in 1) RFW_FLAGS+=(--log-port-access) ;; 0) ;; *) return 1 ;; esac
 }
 
-read_pool_settings() {
-  local existing=$1 size
-  STORAGE_DRIVER=$(jq -r '.driver' <<<"$existing")
-  STORAGE_SOURCE=$(jq -r '.config.source // ""' <<<"$existing")
-  size=$(jq -r '.config.size // ""' <<<"$existing")
-  # Incus can report a byte count; the panel's size field uses units.
-  if [[ "$size" =~ ^[0-9]+$ ]] && [ "$size" != 0 ]; then
-    STORAGE_SIZE=$(jq -nr --arg size "$size" '($size | tonumber / 1048576 | tostring) + "MiB"')
-  elif [[ "$size" =~ ^[0-9]+(\.[0-9]+)?(MiB|GiB|TiB|MB|GB|TB)$ ]]; then
-    STORAGE_SIZE=$size
-  fi
+pve_storage_exists() {
+  command -v pvesm >/dev/null 2>&1 && pvesm status --storage "$1" >/dev/null 2>&1
 }
 
 configure_storage() {
-  local existing='' pools previous_driver=$STORAGE_DRIVER
-  if command -v incus >/dev/null 2>&1; then
-    pools=$(incus storage list -f json) || die '无法读取已有 Incus 存储池，请先检查 Incus 服务'
-    existing=$(jq -c --arg name "$POOL_NAME" '.[] | select(.name == $name)' <<<"$pools")
-  fi
-  if [ -n "$existing" ]; then
-    read_pool_settings "$existing"
-    info "保留已有存储池 $POOL_NAME（$STORAGE_DRIVER），不格式化、不重建"
+  local previous_driver=$STORAGE_DRIVER
+  if pve_storage_exists "$POOL_NAME"; then
+    local detected_type
+    detected_type=$(pvesm status --storage "$POOL_NAME" 2>/dev/null | awk 'NR==2 {print $2}' || true)
+    case "$detected_type" in zfspool|lvmthin|lvm|btrfs|dir) STORAGE_DRIVER=$detected_type ;; esac
+    info "检测到已有 Proxmox VE 存储 $POOL_NAME（$STORAGE_DRIVER），直接复用"
     return 0
   fi
-  ui_menu '1 / 4 · 选择存储池类型（新建池使用面板中配置的名称）' "$STORAGE_DRIVER" \
-    btrfs 'Btrfs · 快照与克隆，推荐通用使用' zfs 'ZFS · 快照与压缩，需要可用的 ZFS 内核模块' \
-    lvm 'LVM thin · 逻辑卷与精简配置' dir '目录 · 简单兼容，部分虚拟机和快照功能受限'
+  ui_menu '1 / 4 · 选择新建 Proxmox VE 存储类型（仅在目标存储不存在时创建）' "$STORAGE_DRIVER" \
+    lvmthin 'LVM-Thin · 精简配置与快照（PVE 默认推荐）' zfspool 'ZFS · 快照与压缩（需已有 ZFS 池）' \
+    lvm 'LVM · 厚配置逻辑卷（需已有卷组）' btrfs 'Btrfs · 目录挂载的 Btrfs 文件系统' \
+    dir '目录 · 简单通用，基于主机文件系统目录'
   STORAGE_DRIVER=$UI_VALUE
   if [ "$STORAGE_DRIVER" != "$previous_driver" ]; then STORAGE_SOURCE=''; fi
-  if [ "$STORAGE_DRIVER" = dir ]; then
-    ui_input '存储目录（留空使用 Incus 默认目录，输入 - 清空预设）' "$STORAGE_SOURCE"
-    STORAGE_SOURCE=$UI_VALUE
-    [ "$STORAGE_SOURCE" != - ] || STORAGE_SOURCE=''
-    [[ -z "$STORAGE_SOURCE" || "$STORAGE_SOURCE" = /* ]] || die '存储目录必须使用绝对路径'
-    return 0
-  fi
-  local source_type=loop
-  [ -z "$STORAGE_SOURCE" ] || source_type=device
-  ui_menu '选择存储来源' "$source_type" loop '创建镜像文件 · 使用现有文件系统的可用空间' device '专用块设备 · 设备上的数据将被清除'
-  if [ "$UI_VALUE" = device ]; then
-    ui_input '输入专用空闲块设备路径，例如 /dev/sdb；安装前须确认设备可清空' "$STORAGE_SOURCE"
-    STORAGE_SOURCE=$UI_VALUE
-    [[ "$STORAGE_SOURCE" = /dev/* && -b "$STORAGE_SOURCE" ]] || die '存储来源必须是有效的 /dev/ 块设备'
-  else
-    STORAGE_SOURCE=''
-    while true; do
-      ui_input '存储镜像容量，例如 100GiB（请小于宿主机剩余空间）' "$STORAGE_SIZE"
-      if [[ "$UI_VALUE" =~ ^[0-9]+(\.[0-9]+)?(MiB|GiB|TiB|MB|GB|TB)$ ]] && [[ ! "$UI_VALUE" =~ ^0+(\.0+)?[A-Za-z]+$ ]]; then STORAGE_SIZE=$UI_VALUE; break; fi
-      warn '请输入有效容量，例如 100GiB'
-    done
-  fi
+  case "$STORAGE_DRIVER" in
+    dir|btrfs)
+      ui_input '存储目录（留空使用 /var/lib/paledove/storage/<名称>）' "$STORAGE_SOURCE"
+      STORAGE_SOURCE=$UI_VALUE
+      [[ -z "$STORAGE_SOURCE" || "$STORAGE_SOURCE" = /* ]] || die '存储目录必须使用绝对路径'
+      ;;
+    zfspool)
+      ui_input '输入已有 ZFS 池名称（如 rpool/data）' "$STORAGE_SOURCE"
+      STORAGE_SOURCE=$UI_VALUE
+      [ -n "$STORAGE_SOURCE" ] || die '请填写 ZFS 池名称'
+      ;;
+    lvm)
+      ui_input '输入已有 LVM 卷组名称（如 pve）' "$STORAGE_SOURCE"
+      STORAGE_SOURCE=$UI_VALUE
+      [ -n "$STORAGE_SOURCE" ] || die '请填写 LVM 卷组名称'
+      ;;
+    lvmthin)
+      ui_input '输入已有 LVM-Thin（格式 卷组/精简池，如 pve/data）' "$STORAGE_SOURCE"
+      STORAGE_SOURCE=$UI_VALUE
+      [ -n "$STORAGE_SOURCE" ] || die '请填写 LVM-Thin 路径'
+      ;;
+  esac
 }
 
 configure_rfw() {
@@ -255,32 +245,10 @@ configure_rfw() {
 }
 
 validate_storage() {
-  case "$STORAGE_DRIVER" in zfs|btrfs|lvm|dir) ;; *) die '不支持的存储驱动' ;; esac
+  case "$STORAGE_DRIVER" in zfspool|lvmthin|lvm|btrfs|dir) ;; *) die '不支持的 Proxmox VE 存储驱动' ;; esac
   [[ ! "$STORAGE_SOURCE" =~ [[:cntrl:]] ]] || die '存储路径包含无效字符'
-  if [ "$STORAGE_DRIVER" = dir ]; then
-    [[ -z "$STORAGE_SOURCE" || ( "$STORAGE_SOURCE" = /* && "$STORAGE_SOURCE" != /dev/* ) ]] || die '目录存储须使用绝对目录路径，不能使用块设备'
-    return 0
-  fi
-  if [ -z "$STORAGE_SOURCE" ]; then
-    [[ "$STORAGE_SIZE" =~ ^[0-9]+(\.[0-9]+)?(MiB|GiB|TiB|MB|GB|TB)$ && ! "$STORAGE_SIZE" =~ ^0+(\.0+)?[A-Za-z]+$ ]] || die '存储容量无效，例如 100GiB'
-  fi
-  if [ -n "$STORAGE_SOURCE" ] && [[ "$STORAGE_SOURCE" = /dev/* ]]; then
-    local partitions target device_type
-    [ -b "$STORAGE_SOURCE" ] || die '选择的块设备不存在'
-    partitions=$(lsblk -nrpo NAME "$STORAGE_SOURCE") || die '无法检查块设备'
-    while IFS= read -r target; do
-      if findmnt -rn -S "$target" >/dev/null 2>&1; then die "设备 $target 已挂载，拒绝创建存储池"; fi
-      if swapon --noheadings --show=NAME 2>/dev/null | grep -Fxq "$target"; then die "设备 $target 正用于交换空间，拒绝创建存储池"; fi
-    done <<<"$partitions"
-    while IFS= read -r device_type; do
-      case "$device_type" in disk|part) ;; *) die '设备存在活动的 LVM、加密卷、RAID 或其他映射，拒绝清空' ;; esac
-    done < <(lsblk -nrpo TYPE "$STORAGE_SOURCE")
-    if [ "$NONINTERACTIVE" != 1 ]; then
-      ui_input "此操作会清除 $STORAGE_SOURCE 上的数据。请输入 ERASE $STORAGE_SOURCE 确认" ''
-      [ "$UI_VALUE" = "ERASE $STORAGE_SOURCE" ] || die '未确认清空设备，已取消安装'
-    else
-      [ "${PALEDOVE_ERASE_DEVICE:-}" = "$STORAGE_SOURCE" ] || die '无人值守创建块设备池须设置 PALEDOVE_ERASE_DEVICE 为对应设备路径'
-    fi
+  if [ "$STORAGE_DRIVER" = dir ] || [ "$STORAGE_DRIVER" = btrfs ]; then
+    [[ -z "$STORAGE_SOURCE" || ( "$STORAGE_SOURCE" = /* && "$STORAGE_SOURCE" != /dev/* ) ]] || die '目录 / Btrfs 存储须使用绝对目录路径'
   fi
 }
 
@@ -301,7 +269,7 @@ prepare_install_ui() {
         else
           printf '用法：bash install.sh [--text] [--install | --uninstall | --uninstall-agent | --uninstall-rfw]\n默认显示彩色数字菜单；--text 关闭菜单颜色，--yes / --non-interactive 仅供安装时采用面板预设。\n安装后可运行 paledove 打开本地维护菜单，无需面板令牌。\n'
         fi
-        printf '卸载需要交互确认；整机卸载还须输入 YES，会删除所有实例和存储池数据。\n'
+        printf '卸载需要交互确认；清理节点接入还须输入 YES，会删除面板托管的实例（保留 Proxmox VE 系统）。\n'
         exit 0 ;;
       *) die "未知参数：$argument" ;;
     esac
@@ -321,9 +289,9 @@ prepare_install_ui() {
 select_node_action() {
   [ "$NODE_ACTION" = menu ] || return 0
   if [ "${NODE_MAINTENANCE_ONLY:-0}" = 1 ]; then
-    ui_menu 'PaleDove · 本地节点维护' cancel uninstall-rfw '单独卸载 RFW 防火墙' uninstall-agent '单独卸载宿主机 Agent' uninstall '彻底卸载 Incus 节点及所有实例数据' cancel '退出'
+    ui_menu 'PaleDove · 本地节点维护' cancel uninstall-rfw '单独卸载 RFW 防火墙' uninstall-agent '单独卸载宿主机 Agent' uninstall '卸载 PaleDove 接入及托管实例（保留 Proxmox VE）' cancel '退出'
   else
-    ui_menu 'PaleDove · 选择宿主机操作' install install '安装 / 配置 Incus、存储、Agent 与防火墙' uninstall-rfw '单独卸载 RFW 防火墙' uninstall-agent '单独卸载宿主机 Agent' uninstall '彻底卸载 Incus 节点及所有实例数据' cancel '退出'
+    ui_menu 'PaleDove · 选择宿主机操作' install install '接入 / 配置 Proxmox VE、存储、Agent 与防火墙' uninstall-rfw '单独卸载 RFW 防火墙' uninstall-agent '单独卸载宿主机 Agent' uninstall '卸载 PaleDove 接入及托管实例（保留 Proxmox VE）' cancel '退出'
   fi
   NODE_ACTION=$UI_VALUE
 }
@@ -334,7 +302,7 @@ configure_installation() {
     info '无人值守模式：采用面板预设安装选项'
   else
     configure_storage
-    ui_toggle '2 / 4 · 是否安装宿主机 Agent（推荐，负责心跳、流量和审查）？' "$INSTALL_AGENT"
+    ui_toggle '2 / 4 · 是否安装宿主机 Agent（必选推荐，负责 NAT 端口映射、流量、容器执行与心跳）？' "$INSTALL_AGENT"
     INSTALL_AGENT=$UI_VALUE
     ui_toggle '是否安装 RFW 入站协议防火墙？' "$INSTALL_FIREWALL"
     INSTALL_FIREWALL=$UI_VALUE
@@ -347,22 +315,12 @@ configure_installation() {
   fi
   [ "$INSTALL_FIREWALL" = 1 ] || ENABLE_FIREWALL_RULES=0
   if [ "$INSTALL_AGENT" = 1 ] && [ "$AGENT_AVAILABLE" != 1 ]; then die '此脚本没有 Agent 安装令牌，请重新从面板下载安装脚本'; fi
-  # Existing pools are always reused, including in unattended mode.
-  if command -v incus >/dev/null 2>&1; then
-    local pools existing
-    pools=$(incus storage list -f json) || die '无法读取已有 Incus 存储池，请先检查 Incus 服务'
-    existing=$(jq -c --arg name "$POOL_NAME" '.[] | select(.name == $name)' <<<"$pools")
-    if [ -n "$existing" ]; then
-      existing_pool=1
-      read_pool_settings "$existing"
-    fi
-  fi
+  if pve_storage_exists "$POOL_NAME"; then existing_pool=1; fi
   [ "$existing_pool" = 1 ] || validate_storage
   if [ "$ENABLE_FIREWALL_RULES" = 1 ]; then rfw_arguments "$RFW_RULE_SELECTION" "$RFW_GEO" "$RFW_COUNTRIES" "$RFW_LOG_PORT_ACCESS" || die '防火墙配置无效'; fi
-  local summary source_label=${STORAGE_SOURCE:-镜像文件 $STORAGE_SIZE}
-  if [ "$STORAGE_DRIVER" = dir ] && [ -z "$STORAGE_SOURCE" ]; then source_label='Incus 默认目录'; fi
-  summary=$(printf '  存储池    :  %s / %s\n  存储来源  :  %s\n  Agent     :  %s\n  RFW 安装  :  %s\n  启用规则  :  %s\n  协议规则  :  %s\n  GeoIP     :  %s\n  端口日志  :  %s\n  RFW 网卡  :  %s' \
-    "$POOL_NAME" "$STORAGE_DRIVER" "$source_label" \
+  local summary source_label=${STORAGE_SOURCE:-复用现有 PVE 存储}
+  summary=$(printf '  PVE 节点  :  %s\n  系统存储  :  %s / %s\n  存储来源  :  %s\n  模板存储  :  %s\n  NAT 网桥  :  %s（%s）\n  Agent     :  %s\n  RFW 安装  :  %s\n  启用规则  :  %s\n  协议规则  :  %s\n  GeoIP     :  %s\n  端口日志  :  %s\n  RFW 网卡  :  %s' \
+    "${PVE_NODE:-pve}" "$POOL_NAME" "$STORAGE_DRIVER" "$source_label" "${TEMPLATE_STORAGE:-local}" "$NAT_NETWORK" "$NAT_CIDR" \
     "$([ "$INSTALL_AGENT" = 1 ] && printf '安装' || printf '跳过，保留现状')" \
     "$([ "$INSTALL_FIREWALL" = 1 ] && printf '安装' || printf '跳过，保留现状')" \
     "$([ "$ENABLE_FIREWALL_RULES" = 1 ] && printf '是' || printf '否，保留现状')" \
@@ -370,7 +328,7 @@ configure_installation() {
     "$([ "$ENABLE_FIREWALL_RULES" = 1 ] && printf '%s' "$RFW_SUMMARY_GEO" || printf '未启用')" \
     "$([ "$RFW_LOG_PORT_ACCESS" = 1 ] && printf '开启' || printf '关闭')" "${RFW_INTERFACE:-自动检测}")
   if [ "$NONINTERACTIVE" != 1 ]; then
-    ui_menu "4 / 4 · 确认安装配置"$'\n\n'"$summary" yes yes '确认并开始安装' no '取消，退出脚本'
+    ui_menu "4 / 4 · 确认安装配置"$'\n\n'"$summary" yes yes '确认并开始配置' no '取消，退出脚本'
     [ "$UI_VALUE" = yes ] || die '已取消安装'
   else
     printf '\n%s\n\n' "$summary"

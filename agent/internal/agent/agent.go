@@ -1,5 +1,5 @@
 // Package agent 是宿主机 Agent 的主循环：定时向面板上报宿主机状态（心跳），并按回复驱动各功能模块——
-// 虚拟机 CPU 限制（vmlimits）、自动升级（upgrade）、节点测试与上架拨测（nodetest）、实例资源上报（instances）、智能分流（egress）。
+// 虚拟机 CPU 限制（vmlimits）、自动升级（upgrade）、节点测试与上架拨测（nodetest）、实例资源上报（instances）、智能分流（egress）、NAT 端口映射（portmap）。
 // 模块只执行签名有效的回复（签名配置下）。
 package agent
 
@@ -18,11 +18,13 @@ import (
 	"github.com/paledove/agent/internal/egress"
 	"github.com/paledove/agent/internal/guestexec"
 	"github.com/paledove/agent/internal/hostinfo"
-	"github.com/paledove/agent/internal/incus"
 	"github.com/paledove/agent/internal/instances"
+	"github.com/paledove/agent/internal/ksm"
 	"github.com/paledove/agent/internal/logx"
 	"github.com/paledove/agent/internal/nodetest"
 	"github.com/paledove/agent/internal/panel"
+	"github.com/paledove/agent/internal/portmap"
+	"github.com/paledove/agent/internal/pve"
 	"github.com/paledove/agent/internal/traffic"
 	"github.com/paledove/agent/internal/upgrade"
 	"github.com/paledove/agent/internal/vmlimits"
@@ -38,6 +40,7 @@ const (
 
 // Report 为上报给面板的宿主机状态（字段与面板 /api/agent/nodes/report 的校验一致）
 type Report struct {
+	KSM               ksm.Status          `json:"ksm"`
 	Version           int                 `json:"version"`
 	Release           string              `json:"release"`
 	CPU               float64             `json:"cpu"`
@@ -52,7 +55,7 @@ type Report struct {
 	OS                string              `json:"os,omitempty"`
 	Kernel            string              `json:"kernel,omitempty"`
 	Arch              string              `json:"arch"`
-	Incus             incus.Info          `json:"incus"`
+	Pve               pve.Info            `json:"pve"`
 	Capabilities      []string            `json:"capabilities"`
 	Traffic           []traffic.Sample    `json:"traffic,omitempty"`
 	TrafficAccounting *traffic.Status     `json:"trafficAccounting,omitempty"`
@@ -60,6 +63,7 @@ type Report struct {
 
 // reportResponse 为面板对上报的回复：上报间隔、最新版本，以及各模块的指令
 type reportResponse struct {
+	KSM      *ksm.Instruction     `json:"ksm"`
 	OK       bool                 `json:"ok"`
 	Interval int                  `json:"interval"`
 	Latest   string               `json:"latest"`
@@ -70,6 +74,8 @@ type reportResponse struct {
 	Instances *instances.Watch `json:"instances"`
 	// 智能分流配置版本（变化时拉取完整配置）
 	Egress *egress.Hint `json:"egress"`
+	// NAT 端口映射配置版本（变化时拉取并原子刷新 nftables DNAT 规则）
+	Portmap *portmap.Hint `json:"portmap"`
 	// 上架拨测任务（用户把实例上架到交易市场时）
 	ListingPings []nodetest.ListingJob `json:"listingPings"`
 	IPv4Checks   []nodetest.IPv4Job    `json:"ipv4Checks"`
@@ -78,9 +84,10 @@ type reportResponse struct {
 }
 
 type Agent struct {
+	ksm        *ksm.Controller
 	panel      *panel.Client
 	cpu        *hostinfo.CPUSampler
-	incus      *incus.Client
+	pve        *pve.Client
 	vm         *vmlimits.Limiter
 	upgrader   *upgrade.Upgrader
 	ping       *nodetest.Pinger
@@ -88,6 +95,7 @@ type Agent struct {
 	ipv4       *nodetest.IPv4Runner
 	inst       *instances.Reporter
 	egress     *egress.Manager
+	portmap    *portmap.Manager
 	traffic    *traffic.Targets
 	accounting *traffic.Collector
 	guest      *guestexec.Runner
@@ -95,26 +103,33 @@ type Agent struct {
 
 func New(cfg config.Config) *Agent {
 	client := panel.New(cfg)
-	inc := incus.New()
+	pveClient := pve.New()
 	return &Agent{
 		panel:      client,
 		cpu:        hostinfo.NewCPUSampler(),
-		incus:      inc,
-		vm:         vmlimits.New(inc),
+		pve:        pveClient,
+		vm:         vmlimits.New(pveClient),
 		upgrader:   upgrade.New(cfg.PanelURL, client.HTTP()),
 		ping:       nodetest.New(),
 		listing:    nodetest.NewListingRunner(),
 		ipv4:       nodetest.NewIPv4Runner(),
 		inst:       instances.New(),
 		egress:     egress.New(),
+		portmap:    portmap.New(),
 		guest:      guestexec.New(),
 		accounting: traffic.New(),
+		ksm:        ksm.New(),
 	}
 }
 
 // Collect 采集一次宿主机状态（CPU 使用率为距上次采集的平均值）
 func (a *Agent) Collect() Report {
+	return a.collect(context.Background())
+}
+
+func (a *Agent) collect(ctx context.Context) Report {
 	r := Report{
+		KSM:          a.ksm.Status(),
 		Version:      buildinfo.Protocol,
 		Release:      buildinfo.Version,
 		CPU:          a.cpu.Percent(),
@@ -126,7 +141,7 @@ func (a *Agent) Collect() Report {
 		OS:           hostinfo.OSName(),
 		Kernel:       hostinfo.Kernel(),
 		Arch:         runtime.GOARCH,
-		Incus:        a.incus.Detect(),
+		Pve:          a.pve.DetectContext(ctx),
 		Capabilities: buildinfo.Capabilities,
 	}
 	if mem, swap, ok := hostinfo.Memory(); ok {
@@ -135,11 +150,11 @@ func (a *Agent) Collect() Report {
 	if total, used, err := hostinfo.DiskStat("/"); err == nil {
 		r.Disk = &hostinfo.DiskUsage{Path: "/", Total: total, Used: used}
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
 	if a.traffic != nil {
+		ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
 		var err error
-		r.Traffic, err = a.accounting.Collect(ctx, a.incus, a.traffic)
+		r.Traffic, err = a.accounting.Collect(ctx, a.pve, a.traffic)
 		r.TrafficAccounting = &traffic.Status{Scope: traffic.Scope, Ready: err == nil}
 		if err != nil {
 			r.TrafficAccounting.Error = logx.Truncate(err.Error(), 500)
@@ -149,9 +164,13 @@ func (a *Agent) Collect() Report {
 	return r
 }
 
-// report 采集并上报一次，返回面板建议的上报间隔；按回复驱动升级、节点测试、实例上报与智能分流
+// report 采集并上报一次，返回面板建议的上报间隔；按回复驱动升级、节点测试、实例上报、智能分流与端口映射
 func (a *Agent) report(ctx context.Context) (time.Duration, error) {
-	body, err := json.Marshal(a.Collect())
+	report := a.collect(ctx)
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	body, err := json.Marshal(report)
 	if err != nil {
 		return 0, err
 	}
@@ -163,7 +182,9 @@ func (a *Agent) report(ctx context.Context) (time.Duration, error) {
 		return 0, fmt.Errorf("面板返回 %d：%s", res.Status, strings.TrimSpace(string(res.Body)))
 	}
 	var r reportResponse
-	_ = json.Unmarshal(res.Body, &r)
+	if err := json.Unmarshal(res.Body, &r); err != nil {
+		return 0, err
+	}
 	switch {
 	case r.Upgrade != nil && res.Verified:
 		// 只执行签名有效的升级指令
@@ -177,6 +198,7 @@ func (a *Agent) report(ctx context.Context) (time.Duration, error) {
 	}
 	// 以下模块只接受签名有效的回复
 	if res.Verified {
+		a.ksm.Apply(r.KSM)
 		a.traffic = r.Traffic
 		a.guest.MaybeRun(ctx, a.panel, r.GuestJobs)
 		// 节点测试：到期或要求立即测试时在后台进行
@@ -190,6 +212,8 @@ func (a *Agent) report(ctx context.Context) (time.Duration, error) {
 		}
 		// 智能分流：配置版本变化时拉取并应用，否则定期回报状态
 		a.egress.MaybeSync(ctx, a.panel, r.Egress)
+		// NAT 端口映射：配置版本变化时拉取并原子刷新 nftables 规则
+		a.portmap.MaybeSync(ctx, a.panel, r.Portmap)
 	}
 	return time.Duration(r.Interval) * time.Second, nil
 }

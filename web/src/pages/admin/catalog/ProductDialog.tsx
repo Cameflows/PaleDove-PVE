@@ -207,7 +207,7 @@ type ProductForm = {
   sortOrder: string;
 };
 
-/** 启动设置表单：数值留空为 Incus 默认值 */
+/** 启动设置表单：数值留空为 Proxmox VE 默认值 */
 type BootForm = { autostart: BootAutostart } & Record<Exclude<keyof BootOptions, 'autostart'>, string>;
 const BOOT_NUMBERS = ['delay', 'priority', 'stopPriority', 'shutdownTimeout'] as const;
 
@@ -253,7 +253,7 @@ const toPayload = (f: ProductForm) => ({
   ),
 });
 
-/** 启动设置：宿主机（Incus）启动时是否自动开机、开机与关机的顺序和关机等待时间 */
+/** 启动设置：宿主机（Proxmox VE）启动时是否自动开机、开机与关机的顺序和关机等待时间 */
 function BootFields({ value, onChange }: { value: BootForm; onChange: (v: BootForm) => void }) {
   const { t } = useI18n();
   const num = (k: (typeof BOOT_NUMBERS)[number], max: number, unit?: string) => (

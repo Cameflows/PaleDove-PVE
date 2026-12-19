@@ -2,9 +2,8 @@
  * 由简体中文消息生成繁体中文（台湾用语）消息文件。
  * 用法：pnpm i18n:tw
  */
-import { writeFileSync } from 'node:fs';
+import { readFileSync, writeFileSync } from 'node:fs';
 import * as OpenCC from 'opencc-js';
-import { zhCN as serverZhCN } from '../src/i18n/zh-CN.ts';
 import { zhCN as webZhCN } from '../../web/src/i18n/zh-CN.ts';
 
 const projectRoot = new URL('../../', import.meta.url);
@@ -67,12 +66,17 @@ function toTW(input: string): string {
   return out;
 }
 
-function emit(path: string, source: Record<string, string>, typeImport: string, typeName: string, exportName: string) {
-  const lines = Object.entries(source).map(([k, v]) => `  ${JSON.stringify(k)}: ${JSON.stringify(toTW(v))},`);
-  const body = `// 此文件由 server/scripts/gen-zh-tw.mts 自动生成，请勿手动修改\n${typeImport}\n\nexport const ${exportName}: Record<${typeName}, string> = {\n${lines.join('\n')}\n};\n`;
-  writeFileSync(new URL(path, projectRoot), body);
-  console.log(`wrote ${path} (${lines.length} keys)`);
+// 1. Rust 服务端 JSON 语言包（server/locales/zh-CN.json -> zh-TW.json）
+const serverSrc = JSON.parse(readFileSync(new URL('server/locales/zh-CN.json', projectRoot), 'utf8')) as Record<string, string>;
+const serverOut: Record<string, string> = {};
+for (const [k, v] of Object.entries(serverSrc)) {
+  serverOut[k] = toTW(v);
 }
+writeFileSync(new URL('server/locales/zh-TW.json', projectRoot), `${JSON.stringify(serverOut, null, 2)}\n`);
+console.log(`wrote server/locales/zh-TW.json (${Object.keys(serverOut).length} keys)`);
 
-emit('server/src/i18n/zh-TW.ts', serverZhCN, "import type { ServerMessageKey } from './zh-CN.ts';", 'ServerMessageKey', 'zhTW');
-emit('web/src/i18n/zh-TW.ts', webZhCN, "import type { MessageKey } from './zh-CN';", 'MessageKey', 'zhTW');
+// 2. 前端 TypeScript 语言包（web/src/i18n/zh-CN.ts -> zh-TW.ts）
+const lines = Object.entries(webZhCN).map(([k, v]) => `  ${JSON.stringify(k)}: ${JSON.stringify(toTW(v))},`);
+const webBody = `// 此文件由 server/scripts/gen-zh-tw.mts 自动生成，请勿手动修改\nimport type { MessageKey } from './zh-CN';\n\nexport const zhTW: Record<MessageKey, string> = {\n${lines.join('\n')}\n};\n`;
+writeFileSync(new URL('web/src/i18n/zh-TW.ts', projectRoot), webBody);
+console.log(`wrote web/src/i18n/zh-TW.ts (${lines.length} keys)`);

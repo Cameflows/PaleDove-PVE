@@ -24,6 +24,7 @@ export function instancePlanDefaults(
     diskWrite: plan.diskWrite,
     diskReadIops: plan.diskReadIops,
     diskWriteIops: plan.diskWriteIops,
+    resourceProtection: plan.resourceProtection,
     bandwidthIn: plan.bandwidthIn,
     bandwidthOut: plan.bandwidthOut,
     traffic: scaleTraffic(plan.traffic, nodeOptions.trafficMultiplier),

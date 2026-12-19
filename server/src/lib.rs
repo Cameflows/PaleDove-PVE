@@ -1,0 +1,20 @@
+#![recursion_limit = "256"]
+
+pub mod config;
+pub mod crypto;
+pub mod db;
+pub mod error;
+pub mod i18n;
+pub mod ip;
+pub mod jobs;
+pub mod kv;
+pub mod middleware;
+pub mod pve;
+pub mod routes;
+pub mod seed;
+pub mod services;
+pub mod settings;
+pub mod shared;
+pub mod state;
+pub mod time;
+pub mod ws;

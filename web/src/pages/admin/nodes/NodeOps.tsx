@@ -1,4 +1,4 @@
-// 宿主机运维：通过 Incus API 直接读取宿主机上的全部实例，按面板记录分类（已登记 / 残留 / 其他），
+// 宿主机运维：通过 Proxmox VE API 直接读取宿主机上的全部实例，按面板记录分类（已登记 / 残留 / 其他），
 // 以及数据库里应在这台宿主机上但找不到的实例；已登记的实例与面板基线比对，可提交基线同步、网络修复任务，
 // 并按面板流程开关机、修改配置、删除（可选退款）；未登记的实例在这里直接开关机、编辑配额、查看配置、删除。
 // 运行中的实例都可以打开网页终端（窗口由 TerminalDock 管理，离开运维页时断开）。
@@ -47,28 +47,22 @@ const CATEGORY: Record<HostInstanceDTO['category'], [MessageKey, 'success' | 'da
 
 /** 差异项的名称 */
 const DRIFT_LABEL: Record<string, MessageKey> = {
-  'limits.cpu': 'ops.key.cpu',
-  'limits.memory': 'ops.key.memory',
-  'limits.cpu.allowance': 'ops.key.cpuAllowance',
-  'limits.cpu.priority': 'ops.key.cpuPriority',
-  'limits.processes': 'ops.key.processes',
-  'boot.autostart': 'ops.key.autostart',
-  'boot.autostart.delay': 'ops.key.bootDelay',
-  'boot.autostart.priority': 'ops.key.bootPriority',
-  'boot.stop.priority': 'ops.key.stopPriority',
-  'boot.host_shutdown_timeout': 'ops.key.shutdownTimeout',
-  'root.limits.read': 'ops.key.rootRead',
-  'root.limits.write': 'ops.key.rootWrite',
-  'user.paledove.id': 'ops.key.panelId',
-  'security.nesting': 'ops.key.nesting',
-  'security.secureboot': 'ops.key.secureboot',
-  'root.size': 'ops.key.rootSize',
+  cores: 'ops.key.cpu',
+  memory: 'ops.key.memory',
+  swap: 'ops.key.swap',
+  cpulimit: 'ops.key.cpuAllowance',
+  cpuunits: 'ops.key.cpuPriority',
+  disk: 'ops.key.rootSize',
+  onboot: 'ops.key.autostart',
+  startup: 'ops.key.startup',
+  unprivileged: 'ops.key.unprivileged',
+  features: 'ops.key.nesting',
+  description: 'ops.key.panelId',
   power: 'ops.key.power',
-  eth0: 'ops.key.eth0',
-  eth1: 'ops.key.eth1',
-  'eth0.limits': 'ops.key.eth0Limits',
-  'eth1.limits': 'ops.key.eth1Limits',
-  proxy: 'ops.key.proxy',
+  net0: 'ops.key.eth0',
+  net1: 'ops.key.eth1',
+  ipconfig0: 'ops.key.ipconfig0',
+  ipconfig1: 'ops.key.ipconfig1',
   'guest.ipv4': 'ops.key.guestIpv4',
   'guest.ipv6': 'ops.key.guestIpv6',
 };
@@ -540,7 +534,9 @@ function EditDialog({ node, inst, onClose, onDone }: { node: NodeDTO; inst: Host
   const [opened, setOpened] = useState<string | null>(null);
   if (inst && opened !== inst.name) {
     setOpened(inst.name);
-    const mem = /^(\d+)MiB$/.exec(inst.memory ?? '')?.[1] ?? (/^(\d+)GiB$/.exec(inst.memory ?? '') ? String(Number(/^(\d+)GiB$/.exec(inst.memory!)![1]) * 1024) : '');
+    const mem =
+      /^(\d+)(?:MiB)?$/.exec(inst.memory ?? '')?.[1] ??
+      (/^(\d+)GiB$/.exec(inst.memory ?? '') ? String(Number(/^(\d+)GiB$/.exec(inst.memory!)![1]) * 1024) : '');
     setForm({ cpu: inst.cpu ?? '', memory: mem, autostart: inst.autostart, description: inst.description });
   }
   const save = useMutation({
@@ -717,7 +713,7 @@ function NodeOpsPanel({ node }: { node: NodeDTO }) {
     const k = kw.trim().toLowerCase();
     return (data?.items ?? [])
       .filter((i) => view === 'all' || (view === 'drift' ? i.drift.length > 0 : i.category === view))
-      .filter((i) => !k || [i.name, i.description, i.record?.hostname, i.record?.user.email, ...i.ipv4, ...i.ipv6].some((s) => s?.toLowerCase().includes(k)));
+      .filter((i) => !k || [i.name, String(i.vmid), i.description, i.record?.hostname, i.record?.user.email, ...i.ipv4, ...i.ipv6].some((s) => s?.toLowerCase().includes(k)));
   }, [data, view, kw]);
 
   const act = async (title: string, description: string, fn: () => Promise<unknown>, done: string, danger = false, requireText?: string) => {
@@ -899,7 +895,9 @@ function NodeOpsPanel({ node }: { node: NodeDTO }) {
                     </div>
                   )}
                   <div className="truncate text-xs text-fg-4" translate="no">
-                    {i.category === 'managed' ? `${i.name} · ${i.record?.user.email}` : i.description || (i.type === 'virtual-machine' ? 'VM' : 'LXC')}
+                    {i.category === 'managed'
+                      ? `VMID ${i.vmid} · ${i.name} · ${i.record?.user.email}`
+                      : `VMID ${i.vmid} · ${i.description || (i.type === 'virtual-machine' ? 'KVM' : 'LXC')}`}
                   </div>
                 </div>
               ),

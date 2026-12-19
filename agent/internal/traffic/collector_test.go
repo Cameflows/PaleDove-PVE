@@ -5,9 +5,39 @@ import (
 	"encoding/json"
 	"errors"
 	"net/netip"
+	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
+
+	"github.com/paledove/agent/internal/pve"
 )
+
+func TestConfigReadFailureKeepsExclusions(t *testing.T) {
+	client := pve.New()
+	client.EtcPveLocal = t.TempDir()
+	c := New()
+	c.bootFile = filepath.Join(client.EtcPveLocal, "boot-id")
+	if err := os.WriteFile(c.bootFile, []byte("boot-id"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c.addresses = func() ([]string, error) { return nil, nil }
+	c.run = func(context.Context, string, ...string) ([]byte, error) {
+		t.Fatal("should not change nft with incomplete exclusions")
+		return nil, nil
+	}
+	for _, scenario := range []string{"missing", "not-directory"} {
+		if scenario == "not-directory" {
+			if err := os.WriteFile(filepath.Join(client.EtcPveLocal, "lxc"), nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if samples, err := c.Collect(context.Background(), client, &Targets{Scope: Scope}); err == nil || len(samples) != 0 {
+			t.Fatalf("%s: expected failed collection, got %v, %v", scenario, samples, err)
+		}
+	}
+}
 
 func TestInternalAndLocalAddressesAreExcluded(t *testing.T) {
 	v4, v6, err := exclusionPrefixes([]string{"10.88.0.1/16", "10.88.0.2", "8.8.4.4", "2606:4700:1234::/48", "2606:4700:1234::1/64"})
@@ -43,11 +73,39 @@ func TestInternalAndLocalAddressesAreExcluded(t *testing.T) {
 	}
 }
 
+func TestPrefixCoverageAndOrdering(t *testing.T) {
+	v4, v6, err := exclusionPrefixes([]string{
+		"8.8.4.0/28,8.8.4.6/25 8.8.4.0/24\n8.8.4.255", "8.8.5.0", "8.8.5.0",
+		"2606:4700::/96", "2606:4700::5/48", "2606:4700::9", "2606:4700:1::",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		values []string
+		start  string
+		want   []string
+	}{
+		{v4, "8.8.", []string{"8.8.4.0/24", "8.8.5.0/32"}},
+		{v6, "2606:4700:", []string{"2606:4700::/48", "2606:4700:1::/128"}},
+	} {
+		var got []string
+		for _, value := range tc.values {
+			if strings.HasPrefix(value, tc.start) {
+				got = append(got, value)
+			}
+		}
+		if !slices.Equal(got, tc.want) {
+			t.Fatalf("got %v, want %v", got, tc.want)
+		}
+	}
+}
+
 func fixtureState() []byte {
 	objects := []any{map[string]any{"table": map[string]any{"name": table, "comment": Scope}}}
-	for _, name := range []string{"internal4", "internal6"} {
-		objects = append(objects, map[string]any{"set": map[string]any{"name": name}})
-	}
+	objects = append(objects,
+		json.RawMessage(`{"set":{"name":"internal4","elem":[{"prefix":{"addr":"10.0.0.0","len":8}}]}}`),
+		json.RawMessage(`{"set":{"name":"internal6","elem":[{"prefix":{"addr":"fc00::","len":7}}]}}`))
 	for _, value := range []struct {
 		name, generation string
 		count            uint64
@@ -74,6 +132,9 @@ func TestCounterDirectionsAndAtomicRules(t *testing.T) {
 			}
 			return []byte(`{"nftables":[]}`), nil
 		}
+		if !exists {
+			return nil, errors.New("table not found")
+		}
 		return fixtureState(), nil
 	}
 	samples, err := c.collectDevices(context.Background(), []device{{"vm1", "eth0", "tap0", "ptest"}}, []string{"8.8.4.4"})
@@ -84,6 +145,7 @@ func TestCounterDirectionsAndAtomicRules(t *testing.T) {
 		t.Fatalf("%+v", samples)
 	}
 	for _, rule := range []string{
+		"create table netdev paledove_traffic",
 		`hook egress device "tap0"`, `hook ingress device "tap0"`,
 		"ptest_rx ip saddr != @internal4 counter name ptest_rx", "ptest_tx ip daddr != @internal4 counter name ptest_tx",
 		"ptest_rx ip6 saddr != @internal6 counter name ptest_rx", "ptest_tx ip6 daddr != @internal6 counter name ptest_tx",
@@ -105,7 +167,7 @@ func TestCounterDirectionsAndAtomicRules(t *testing.T) {
 	if strings.Contains(script, "add counter") || strings.Contains(script, "delete counter") || strings.Contains(script, "add chain") {
 		t.Fatal("更新排除网段不能重置已有计数")
 	}
-	if !strings.Contains(script, "1.0.0.1/32") || samples[0].Interfaces["eth0"].Generation != first {
+	if !strings.Contains(script, "1.0.0.1/32") || strings.Contains(script, "internal6") || samples[0].Interfaces["eth0"].Generation != first {
 		t.Fatal("排除集合未刷新或代次变化")
 	}
 	// Agent 重启仍从内核命名计数器读取，不回退 sysfs，也不重建计数器。
@@ -117,24 +179,78 @@ func TestCounterDirectionsAndAtomicRules(t *testing.T) {
 	}
 }
 
+func TestSteadyReadAndSetRepair(t *testing.T) {
+	c := New()
+	state := string(fixtureState())
+	var scripts []string
+	var reads int
+	var failWrite bool
+	c.run = func(_ context.Context, input string, args ...string) ([]byte, error) {
+		if input == "" {
+			reads++
+			return []byte(state), nil
+		}
+		scripts = append(scripts, input)
+		if failWrite {
+			return nil, errors.New("write failed")
+		}
+		state = string(fixtureState())
+		return nil, nil
+	}
+	collect := func(excluded ...string) ([]Sample, error) {
+		reads, scripts = 0, nil
+		return c.collectDevices(context.Background(), []device{{"vm1", "eth0", "tap0", "ptest"}}, excluded)
+	}
+	if _, err := collect(); err != nil || len(scripts) != 1 {
+		t.Fatalf("initial sync: %v %v", err, scripts)
+	}
+	state = strings.Replace(state, `"bytes":350`, `"bytes":511`, 1)
+	samples, err := collect("10.1.2.3")
+	if err != nil || len(samples) != 1 || samples[0].Interfaces["eth0"].Rx != 511 || len(scripts) != 0 || reads != 1 {
+		t.Fatalf("stable read: %+v, %v, reads=%d scripts=%v", samples, err, reads, scripts)
+	}
+	state = strings.Replace(state, "fc00::", "fd00::", 1)
+	failWrite = true
+	if samples, err := collect(); err == nil || len(samples) != 0 {
+		t.Fatalf("failed write reported traffic: %+v, %v", samples, err)
+	}
+	failWrite = false
+	if _, err := collect(); err != nil || len(scripts) != 1 || !strings.Contains(scripts[0], "internal6") || strings.Contains(scripts[0], "internal4") {
+		t.Fatalf("drift not repaired: %v %v", err, scripts)
+	}
+	state = strings.Replace(state, `"name":"internal4"`, `"name":"missing"`, 1)
+	if _, err := collect(); err != nil || len(scripts) != 1 || !strings.Contains(scripts[0], "add set netdev paledove_traffic internal4") {
+		t.Fatalf("missing set not recreated: %v %v", err, scripts)
+	}
+}
+
 func TestFailuresNeverProduceBillableSamples(t *testing.T) {
-	for _, stage := range []string{"read", "apply", "decode", "ownership"} {
+	for _, stage := range []string{"read", "apply", "decode", "ownership", "unreadable", "empty-set"} {
 		t.Run(stage, func(t *testing.T) {
 			c := New()
 			c.run = func(_ context.Context, input string, args ...string) ([]byte, error) {
+				if input != "" && stage != "apply" && stage != "empty-set" {
+					t.Fatalf("unexpected write: %s", input)
+				}
 				if stage == "read" || (stage == "apply" && input != "") {
 					return nil, errors.New("nft unavailable")
 				}
 				if stage == "decode" {
 					return []byte("invalid-json"), nil
 				}
-				if strings.Join(args, " ") == "-j list tables netdev" {
-					if stage == "ownership" {
-						return []byte(`{"nftables":[{"table":{"name":"paledove_traffic"}}]}`), nil
-					}
-					return []byte(`{"nftables":[]}`), nil
+				if stage == "apply" {
+					return fixtureState(), nil
 				}
-				return []byte(`{"nftables":[{"table":{"comment":"other-owner"}}]}`), nil
+				if stage == "empty-set" {
+					return []byte(strings.Replace(string(fixtureState()), `"elem"`, `"missing"`, 1)), nil
+				}
+				if strings.Join(args, " ") == "-j list tables netdev" {
+					return []byte(`{"nftables":[{"table":{"name":"paledove_traffic"}}]}`), nil
+				}
+				if stage == "unreadable" {
+					return nil, errors.New("permission denied")
+				}
+				return []byte(`{"nftables":[{"table":{"name":"paledove_traffic","comment":"other-owner"}}]}`), nil
 			}
 			if samples, err := c.collectDevices(context.Background(), []device{{"vm1", "eth0", "tap0", "ptest"}}, nil); err == nil || len(samples) != 0 {
 				t.Fatalf("采集失败不应回退网卡总量：%+v %v", samples, err)

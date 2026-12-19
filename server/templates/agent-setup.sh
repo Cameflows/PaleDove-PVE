@@ -91,7 +91,7 @@ install_paledove_agent() {
   cat > /etc/systemd/system/paledove-agent.service <<'PALEDOVE_UNIT'
 [Unit]
 Description=PaleDove host agent
-After=network-online.target incus.service
+After=network-online.target pvedaemon.service pve-guests.service
 Wants=network-online.target
 
 [Service]

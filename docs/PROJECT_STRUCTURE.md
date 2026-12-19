@@ -1,6 +1,6 @@
 # 项目目录说明
 
-PaleDove 参照 Kubernetes 项目的组织方式，将 `server/` 和 `web/` 直接放在根目录；`agent/` 存放宿主机 Agent。Node.js workspace 只包含前后端两个应用，共用契约与纯函数放在 `server/src/shared/`，前端通过 `web/src/shared/` 统一引用同一份源码，维护脚本按职责放在各模块的 `scripts/` 下。
+PaleDove 将 `server/`（Rust：Axum 0.8 + Tokio + SQLx 0.8）、`web/`（React 19 + Rsbuild）和 `agent/`（Go）直接放在根目录。pnpm workspace 管理前端 `web/`，Cargo 管理服务端 `server/`，Go 管理宿主机 `agent/`。
 
 ```text
 idcpanel/
@@ -28,14 +28,15 @@ idcpanel/
 | `agent/internal/traffic/`、`guestexec/` | 宿主机网卡流量采样与虚拟机 SSH 备用执行 |
 | `server/src/services/agent/host-traffic.ts`、`guest-exec.ts` | 流量基线持久化、加密 SSH 任务与结果校验 |
 | `agent/scripts/` | Agent 的双架构构建、校验清单与 Release 打包 |
-| `server/src/routes/` | Fastify API，管理员接口放在 `admin/` 下 |
+| `server/src/routes/` | Axum 0.8 HTTP/WebSocket API，管理员接口放在 `admin/` 下 |
 | `server/src/services/` | 开通、计费、支付、审查、宿主机安装、邮件等业务逻辑 |
-| `server/src/incus/` | Incus 客户端、模拟客户端与本地证书读取 |
-| `server/src/jobs/` | 任务队列、Worker 与定时任务 |
-| `server/src/lib/`、`plugins/` | 服务端基础设施与 Fastify 插件 |
-| `server/prisma/` | PostgreSQL 数据模型、迁移历史和初始化数据 |
-| `server/test/` | 服务端测试，集成测试使用临时数据库 |
-| `server/templates/` | Incus、Caddy、Agent 的运行时安装模板，每次下载重新读取，生产部署必须包含 |
+| `server/src/pve/` | Proxmox VE HTTP 客户端、模拟客户端与面板客户端证书读取 |
+| `server/src/jobs/` | Tokio 任务 Worker 与定时任务调度 |
+| `server/src/db/`、`kv/`、`middleware/` | 双数据库层（PostgreSQL / SQLite）、Redis / 内存 KV 与会话中间件 |
+| `server/migrations/`、`sql/` | PostgreSQL 迁移历史（兼容 `_prisma_migrations`）与 SQLite schema |
+| `server/locales/` | 服务端多语言 JSON 字典（`zh-CN.json`、`zh-TW.json`、`en.json`） |
+| `server/tests/` | 服务端集成测试（临时 SQLite + `memory://` + `mock://`） |
+| `server/templates/` | Proxmox VE、Caddy、Agent 的运行时安装模板，每次下载重新读取，生产部署必须包含 |
 | `web/src/pages/` | 按公开页面、用户后台、管理后台和共享业务划分的页面 |
 | `docs/THEME_DEV.md`、`docs/theme-starter/` | 自定义主题开发指南与可直接打包上传的示例主题脚手架 |
 | `web/src/components/` | 公共 UI、图表和跨页面复用的业务组件 |

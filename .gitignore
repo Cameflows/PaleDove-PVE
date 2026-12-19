@@ -8,11 +8,10 @@ docs/theme-starter/*.zip
 .env.*
 !.env.example
 *.log
-server/src/generated/
+server/target/
 server/data/
-server/certs/incus/*
-!server/certs/incus/README.md
-server/prisma/sqlite/
+server/certs/panel/*
+!server/certs/panel/README.md
 .DS_Store
 coverage/
 /*.zip

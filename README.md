@@ -4,16 +4,15 @@
 
 <h1 align="center">PaleDove</h1>
 
-<p align="center"><strong>基于 Incus 的 IDC 云服务器售卖与管理面板</strong></p>
+<p align="center"><strong>基于 Proxmox VE 与 Rust 的 IDC 云服务器售卖与管理面板</strong></p>
 
 <p align="center">实例交付 · 账单与支付 · 宿主机运维 · 用户服务</p>
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="License: MIT" /></a>
-  <a href="https://nodejs.org/"><img src="https://img.shields.io/badge/Node.js-%E2%89%A522.12-339933?logo=nodedotjs&logoColor=white" alt="Node.js >= 22.12" /></a>
-  <a href="https://pnpm.io/"><img src="https://img.shields.io/badge/pnpm-10-F69220?logo=pnpm&logoColor=white" alt="pnpm 10" /></a>
+  <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/Rust-Axum%200.8%20%2B%20SQLx-orange?logo=rust&logoColor=white" alt="Rust Axum 0.8 + SQLx" /></a>
   <a href="https://react.dev/"><img src="https://img.shields.io/badge/React-19-149ECA?logo=react&logoColor=white" alt="React 19" /></a>
-  <a href="https://linuxcontainers.org/incus/"><img src="https://img.shields.io/badge/Incus-REST_API-73BA25" alt="Incus REST API" /></a>
+  <a href="https://www.proxmox.com/"><img src="https://img.shields.io/badge/Proxmox%20VE-REST_API-E57000" alt="Proxmox VE REST API" /></a>
 </p>
 
 <p align="center">
@@ -22,12 +21,12 @@
   <a href="#本地开发">本地开发</a> ·
   <a href="#docker-部署">Docker 部署</a> ·
   <a href="#文档导航">文档</a> ·
-  <a href="https://github.com/xingkongliec/PaleDove/issues">反馈问题</a>
+  <a href="https://github.com/Cameflows/PaleDove-PVE/issues">反馈问题</a>
 </p>
 
 ## 项目简介
 
-PaleDove 面向 IDC 与云服务运营者，通过 Incus REST API 管理容器和虚拟机，覆盖从产品上架、生成账单、支付开通，到续费、监控、到期暂停与回收的实例生命周期。
+PaleDove 面向 IDC 与云服务运营者，服务端基于 **Rust（Axum 0.8 + Tokio + SQLx 0.8）** 实现，通过 Proxmox VE REST API 管理 LXC 容器与 KVM 虚拟机，覆盖从产品上架、生成账单、支付开通，到续费、监控、到期暂停与回收的实例生命周期。
 
 项目包含用户控制台、管理后台和独立宿主机 Agent。支持简体中文、繁体中文与 English，提供浅色 / 深色主题，并适配桌面和手机。
 
@@ -114,13 +113,13 @@ IP 被墙仅指**同一 IP 在中国大陆的 ICMP、全 TCP、全 UDP 全部阻
 
 ## 本地开发
 
-需要 **Node.js ≥ 22.12**、**pnpm 10** 与 Git。仅构建宿主机 Agent 时需要 **Go ≥ 1.22**。
+需要 **Rust ≥ 1.85（Cargo）**、**Node.js ≥ 22.12**、**pnpm 10** 与 Git。仅构建宿主机 Agent 时需要 **Go ≥ 1.22**。
 
 ### 1. 获取源码与安装依赖
 
 ```bash
-git clone https://github.com/xingkongliec/PaleDove.git
-cd PaleDove
+git clone https://github.com/Cameflows/PaleDove-PVE.git
+cd PaleDove-PVE
 pnpm install --frozen-lockfile
 ```
 
@@ -274,7 +273,7 @@ GitHub Release → 面板代理与校验缓存 → 宿主机安装 / 自动升�
 在对应部署环境文件中设置下载源，例如本仓库：
 
 ```dotenv
-AGENT_RELEASE_REPOSITORY=xingkongliec/PaleDove
+AGENT_RELEASE_REPOSITORY=Cameflows/PaleDove-PVE
 # 私有仓库或需要提高 GitHub API 配额时填写
 AGENT_RELEASE_TOKEN=
 ```
@@ -360,7 +359,7 @@ PaleDove/
 | `pnpm build:agent` / `pnpm build:agent:release` | 构建 Agent / Release 资产 |
 | `pnpm test:agent` / `pnpm test:docker` / `pnpm test:startup` | Agent、容器与启动检查 |
 
-欢迎通过 [Issue](https://github.com/xingkongliec/PaleDove/issues) 报告问题，或提交聚焦单一改动的 Pull Request。请说明复现步骤、部署方式、相关版本与验证结果，日志中的令牌和密钥应先脱敏。
+欢迎通过 [Issue](https://github.com/Cameflows/PaleDove-PVE/issues) 报告问题，或提交聚焦单一改动的 Pull Request。请说明复现步骤、部署方式、相关版本与验证结果，日志中的令牌和密钥应先脱敏。
 
 - 提交前运行相关类型检查与测试；修改 Agent 或容器配置时执行对应检查。
 - 修改 `server/prisma/schema.prisma` 后补充 PostgreSQL 增量迁移；SQLite 开发同步不会自动生成生产迁移文件。

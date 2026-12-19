@@ -55,7 +55,7 @@ export function NodeSettings({ node }: { node: NodeDTO }) {
       <Card className="overflow-hidden">
         <HostFields value={form} onChange={setForm} />
         <NetworkFields value={form} onChange={setForm} />
-        <AdvancedFields value={form} onChange={setForm} endpoint={node.endpoint} />
+        <AdvancedFields value={form} onChange={setForm} endpoint={node.endpoint} hasPveToken={node.hasPveToken} />
         <FormFooter>
           {dirty && (
             <span className="mr-auto inline-flex items-center gap-1.5 text-sm text-fg-3">

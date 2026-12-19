@@ -3,31 +3,26 @@ set -eu
 
 cd /app/server
 
-migrate() {
-    node node_modules/prisma/build/index.js migrate deploy --config prisma.config.ts
-}
-
 case "${1:-start}" in
     start)
-        node scripts/docker/check-env.mjs start
         if [ "${DB_MIGRATE:-true}" = "true" ]; then
-            migrate
+            paledove-server migrate
         fi
-        node dist/init-admin.js
-        exec node dist/index.js
+        paledove-server init-admin
+        exec paledove-server start
         ;;
     migrate)
-        node scripts/docker/check-env.mjs migrate
-        migrate
+        exec paledove-server migrate
         ;;
     seed)
-        node scripts/docker/check-env.mjs seed
-        exec node dist/seed.js
+        exec paledove-server seed
+        ;;
+    init-admin)
+        exec paledove-server init-admin
         ;;
     init)
-        node scripts/docker/check-env.mjs init
-        migrate
-        exec node dist/seed.js
+        paledove-server migrate
+        exec paledove-server seed
         ;;
     *)
         exec "$@"

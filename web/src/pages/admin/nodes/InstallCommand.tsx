@@ -133,7 +133,7 @@ export function NodeInstallSteps({
       <Step n={2} done={connected} last title={t('nodes.verifyStep')} description={t('nodes.verifyStepDesc')}>
         {connected ? (
           <Alert tone={node.status === 'ONLINE' ? 'success' : 'warning'} title={node.status === 'ONLINE' ? t('nodes.registered') : t('nodes.registeredOffline')}>
-            {node.status === 'ONLINE' ? [node.incusVersion && `Incus ${node.incusVersion}`, ...warnings].filter(Boolean).join('；') || undefined : node.lastError}
+            {node.status === 'ONLINE' ? [node.pveVersion && `Proxmox VE ${node.pveVersion}`, ...warnings].filter(Boolean).join('；') || undefined : node.lastError}
           </Alert>
         ) : (
           <>

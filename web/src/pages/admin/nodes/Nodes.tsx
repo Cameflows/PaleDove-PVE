@@ -15,7 +15,7 @@ import { fromNow } from '@/lib/format';
 import { toast } from '@/lib/toast';
 import { MODE_LABEL } from './NodeForm';
 
-/** 测试连接：确认面板证书仍被信任，并刷新状态、Incus 版本与 NAT 网段（只读取宿主机信息） */
+/** 测试连接：确认 PVE API Token 有效，并刷新状态、Proxmox VE 版本与 NAT 网段（只读取宿主机信息） */
 function TestButton({ node }: { node: NodeDTO }) {
   const { t } = useI18n();
   const qc = useQueryClient();
@@ -137,10 +137,10 @@ export default function AdminNodes() {
               { key: 'ip', header: t('nodes.publicIp'), cell: (n) => <span className="font-mono text-xs">{n.publicIp || '—'}</span> },
               {
                 key: 'ver',
-                header: 'Incus',
+                header: 'Proxmox VE',
                 cell: (n) => (
                   <div>
-                    <div className="text-xs text-fg-2">{n.incusVersion ?? '—'}</div>
+                    <div className="text-xs text-fg-2">{n.pveVersion ?? '—'}</div>
                     {n.arch && <div className="mt-0.5 font-mono text-[11px] text-fg-3">{n.arch}</div>}
                   </div>
                 ),

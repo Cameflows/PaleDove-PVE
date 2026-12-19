@@ -1,4 +1,6 @@
-// Package guestexec 在 incus-agent 离线时通过 SSH 执行已签名的面板任务。
+// Package guestexec 为 Proxmox VE 宿主机执行已签名的面板任务：
+//   - LXC 容器：校验 /etc/pve/local/lxc/<vmid>.conf 中的 paledove-id 后，通过 pct exec 执行；
+//   - KVM 虚拟机（QEMU Guest Agent 离线回退）：校验 /etc/pve/local/qemu-server/<vmid>.conf 后，通过 SSH 执行。
 package guestexec
 
 import (
@@ -9,24 +11,26 @@ import (
 	"fmt"
 	"net"
 	"net/http"
-	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
-	"github.com/paledove/agent/internal/incus"
 	"github.com/paledove/agent/internal/panel"
+	"github.com/paledove/agent/internal/pve"
 )
 
 type Job struct {
 	RequestID  string            `json:"requestId"`
 	ID         int               `json:"id"`
 	Name       string            `json:"name"`
-	Project    string            `json:"project"`
+	VMID       int               `json:"vmid"`
+	GuestType  string            `json:"guestType"` // "lxc" | "qemu"
+	PveNode    string            `json:"pveNode"`
 	Host       string            `json:"host"`
 	Password   string            `json:"password"`
 	TrustEpoch string            `json:"trustEpoch"`
@@ -35,6 +39,7 @@ type Job struct {
 	Timeout    int               `json:"timeout"`
 	Deadline   int64             `json:"deadline"`
 }
+
 type Result struct {
 	RequestID string `json:"requestId"`
 	ExitCode  int    `json:"exitCode"`
@@ -42,20 +47,23 @@ type Result struct {
 	Stderr    string `json:"stderr"`
 	Error     bool   `json:"error,omitempty"`
 }
+
 type cached struct {
 	result Result
 	at     time.Time
 }
+
 type Runner struct {
 	mu      sync.Mutex
 	running bool
 	results map[string]cached
+	pve     *pve.Client
 }
 
-func New() *Runner { return &Runner{results: map[string]cached{}} }
+func New() *Runner { return &Runner{results: map[string]cached{}, pve: pve.New()} }
 
 var envName = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]*$`)
-var instanceName = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9-]{0,62}$`)
+var instanceName = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,62}$`)
 
 func quote(s string) string { return "'" + strings.ReplaceAll(s, "'", "'\"'\"'") + "'" }
 
@@ -97,9 +105,12 @@ func (b *limitedBuffer) Write(p []byte) (int, error) {
 	return n, nil
 }
 
-func execute(ctx context.Context, job Job) Result {
+func executeWith(ctx context.Context, client *pve.Client, job Job) Result {
 	result := Result{RequestID: job.RequestID, ExitCode: -1, Error: true}
-	if net.ParseIP(job.Host) == nil || !instanceName.MatchString(job.Name) || job.ID <= 0 || job.Password == "" || job.Timeout < 1 || job.Timeout > 60 || job.Deadline <= time.Now().UnixMilli() {
+	if job.VMID < 100 || !instanceName.MatchString(job.Name) || job.ID <= 0 || (job.GuestType != "lxc" && job.GuestType != "qemu") || job.Timeout < 1 || job.Timeout > 60 || job.Deadline <= time.Now().UnixMilli() {
+		return result
+	}
+	if job.GuestType == "qemu" && (net.ParseIP(job.Host) == nil || job.Password == "") {
 		return result
 	}
 	script, err := Script(job)
@@ -110,33 +121,43 @@ func execute(ctx context.Context, job Job) Result {
 	defer cancel()
 	ctx, deadlineCancel := context.WithDeadline(ctx, time.UnixMilli(job.Deadline))
 	defer deadlineCancel()
-	var inst struct {
-		Type   string            `json:"type"`
-		Status string            `json:"status"`
-		Config map[string]string `json:"expanded_config"`
-	}
-	c := incus.New()
-	if c.Get(ctx, "/1.0/instances/"+url.PathEscape(job.Name)+"?project="+url.QueryEscape(job.Project), &inst) != nil || inst.Type != "virtual-machine" || inst.Status != "Running" || inst.Config["user.paledove.id"] != fmt.Sprint(job.ID) || inst.Config["volatile.uuid"] == "" {
+
+	cfg, err := client.GuestConfig(job.GuestType, job.VMID)
+	if err != nil || pve.PanelID(cfg) != job.ID {
 		return result
 	}
-	dir, err := os.MkdirTemp("", "paledove-ssh-")
-	if err != nil {
-		return result
+
+	var cmd *exec.Cmd
+	var cleanup func()
+	if job.GuestType == "lxc" {
+		cmd = exec.CommandContext(ctx, "pct", "exec", strconv.Itoa(job.VMID), "--", "sh", "-s")
+		cmd.Stdin = strings.NewReader(script)
+	} else {
+		dir, err := os.MkdirTemp("", "paledove-ssh-")
+		if err != nil {
+			return result
+		}
+		cleanup = func() { _ = os.RemoveAll(dir) }
+		passwordPath := filepath.Join(dir, "password")
+		askpass := filepath.Join(dir, "askpass")
+		if os.WriteFile(passwordPath, []byte(job.Password), 0600) != nil || os.WriteFile(askpass, []byte("#!/bin/sh\nexec cat -- \"$PD_PASSWORD_FILE\"\n"), 0700) != nil {
+			cleanup()
+			return result
+		}
+		knownDir := "/var/lib/paledove/guest-known-hosts"
+		if os.MkdirAll(knownDir, 0700) != nil {
+			cleanup()
+			return result
+		}
+		alias := fmt.Sprintf("paledove-%x", sha256.Sum256([]byte(fmt.Sprintf("%s:%d:%s", job.PveNode, job.VMID, job.TrustEpoch))))
+		cmd = exec.CommandContext(ctx, "ssh", "-F", "/dev/null", "-o", "ConnectTimeout=10", "-o", "ConnectionAttempts=1", "-o", "NumberOfPasswordPrompts=1", "-o", "PreferredAuthentications=password,keyboard-interactive", "-o", "PubkeyAuthentication=no", "-o", "StrictHostKeyChecking=accept-new", "-o", "UserKnownHostsFile="+filepath.Join(knownDir, alias), "-o", "HostKeyAlias="+alias, "-o", "LogLevel=ERROR", "root@"+job.Host, "sh -s")
+		cmd.Env = append(os.Environ(), "SSH_ASKPASS="+askpass, "SSH_ASKPASS_REQUIRE=force", "DISPLAY=paledove:0", "PD_PASSWORD_FILE="+passwordPath)
+		cmd.Stdin = strings.NewReader(script)
 	}
-	defer os.RemoveAll(dir)
-	passwordPath := filepath.Join(dir, "password")
-	askpass := filepath.Join(dir, "askpass")
-	if os.WriteFile(passwordPath, []byte(job.Password), 0600) != nil || os.WriteFile(askpass, []byte("#!/bin/sh\nexec cat -- \"$PD_PASSWORD_FILE\"\n"), 0700) != nil {
-		return result
+	if cleanup != nil {
+		defer cleanup()
 	}
-	knownDir := "/var/lib/paledove/guest-known-hosts"
-	if os.MkdirAll(knownDir, 0700) != nil {
-		return result
-	}
-	alias := fmt.Sprintf("paledove-%x", sha256.Sum256([]byte(job.Project+":"+inst.Config["volatile.uuid"]+":"+job.TrustEpoch)))
-	cmd := exec.CommandContext(ctx, "ssh", "-F", "/dev/null", "-o", "ConnectTimeout=10", "-o", "ConnectionAttempts=1", "-o", "NumberOfPasswordPrompts=1", "-o", "PreferredAuthentications=password,keyboard-interactive", "-o", "PubkeyAuthentication=no", "-o", "StrictHostKeyChecking=accept-new", "-o", "UserKnownHostsFile="+filepath.Join(knownDir, alias), "-o", "HostKeyAlias="+alias, "-o", "LogLevel=ERROR", "root@"+job.Host, "sh -s")
-	cmd.Env = append(os.Environ(), "SSH_ASKPASS="+askpass, "SSH_ASKPASS_REQUIRE=force", "DISPLAY=paledove:0", "PD_PASSWORD_FILE="+passwordPath)
-	cmd.Stdin = strings.NewReader(script)
+
 	var stdout, stderr limitedBuffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
@@ -156,6 +177,10 @@ func execute(ctx context.Context, job Job) Result {
 	result.Stdout = stdout.String()
 	result.Stderr = stderr.String()
 	return result
+}
+
+func execute(ctx context.Context, job Job) Result {
+	return executeWith(ctx, pve.New(), job)
 }
 
 // 已执行结果保留十分钟；回传失败时重传结果，避免密码等命令重复执行。
@@ -180,7 +205,7 @@ func (r *Runner) MaybeRun(ctx context.Context, c *panel.Client, jobs []Job) {
 			}
 			old, ok := r.results[job.RequestID]
 			if !ok {
-				old = cached{execute(ctx, job), time.Now()}
+				old = cached{executeWith(ctx, r.pve, job), time.Now()}
 				r.results[job.RequestID] = old
 			}
 			body, _ := json.Marshal(old.result)

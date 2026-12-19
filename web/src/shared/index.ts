@@ -1,2 +1,14 @@
-// 前后端共用同一份契约与纯函数，避免枚举和业务规则产生差异。
-export * from '../../../server/src/shared/index';
+export * from './enums';
+export * from './labels';
+export * from './types';
+export * from './access';
+export * from './maintenance';
+export * from './tickets';
+export * from './images';
+export * from './payments';
+export * from './products';
+export * from './avatar';
+export * from './ping';
+export * from './night-market';
+export * from './popups';
+export * from './themes';

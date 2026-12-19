@@ -33,9 +33,11 @@ export interface NodeFormValues {
   // 以下仅在编辑页面修改
   region: string;
   serverFingerprint: string;
-  project: string;
+  pveNode: string;
+  pveTokenId: string;
+  pveTokenSecret: string;
   storagePool: string;
-  profile: string;
+  templateStorage: string;
   natNetwork: string;
   maxInstances: string;
   requireRealName: boolean;
@@ -57,7 +59,7 @@ export function nodeToForm(n?: NodeDTO): NodeFormValues {
     name: n?.name ?? '',
     description: n?.description ?? '',
     address: n?.address ?? '',
-    apiPort: String(n?.apiPort ?? 8443),
+    apiPort: String(n?.apiPort ?? 8006),
     country: n?.country ?? '',
     networkMode: n?.networkMode ?? 'NAT',
     publicIp: n?.publicIp ?? '',
@@ -75,10 +77,12 @@ export function nodeToForm(n?: NodeDTO): NodeFormValues {
     dnsServers: n?.dnsServers ?? '1.1.1.1,8.8.8.8',
     region: n?.region ?? '',
     serverFingerprint: n?.serverFingerprint ?? '',
-    project: n?.project ?? 'default',
-    storagePool: n?.storagePool ?? 'default',
-    profile: n?.profile ?? 'default',
-    natNetwork: n?.natNetwork ?? 'incusbr0',
+    pveNode: n?.pveNode ?? 'pve',
+    pveTokenId: n?.pveTokenId ?? '',
+    pveTokenSecret: '',
+    storagePool: n?.storagePool ?? 'local-lvm',
+    templateStorage: n?.templateStorage ?? 'local',
+    natNetwork: n?.natNetwork ?? 'vmbr1',
     maxInstances: String(n?.maxInstances ?? 100),
     requireRealName: n?.requireRealName ?? false,
     pingEnabled: n?.pingEnabled ?? false,
@@ -99,6 +103,9 @@ export function hostPayload(v: NodeFormValues) {
     description: v.description,
     address: v.address,
     apiPort: Number(v.apiPort),
+    pveNode: v.pveNode.trim() || 'pve',
+    ...(v.pveTokenId.trim() ? { pveTokenId: v.pveTokenId.trim() } : {}),
+    ...(v.pveTokenSecret.trim() ? { pveTokenSecret: v.pveTokenSecret.trim() } : {}),
     country: v.country,
     networkMode: v.networkMode,
     publicIp: v.publicIp,
@@ -121,9 +128,9 @@ export function formToPayload(v: NodeFormValues) {
     ...hostPayload(v),
     region: v.region,
     serverFingerprint: v.serverFingerprint || null,
-    project: v.project,
+    pveTokenId: v.pveTokenId.trim(),
     storagePool: v.storagePool,
-    profile: v.profile,
+    templateStorage: v.templateStorage || 'local',
     natNetwork: v.natNetwork,
     maxInstances: Number(v.maxInstances),
     requireRealName: v.requireRealName,
@@ -226,6 +233,9 @@ export function HostFields({ value, onChange }: { value: NodeFormValues; onChang
         </div>
         <FormField label={t('nodeForm.description')} className="sm:col-span-2">
           <Input value={value.description} onChange={set('description')} placeholder="Hong Kong DC1" />
+        </FormField>
+        <FormField label={t('nodeForm.pveNode')}>
+          <Input value={value.pveNode} onChange={set('pveNode')} className="font-mono text-xs" placeholder="pve" autoComplete="off" />
         </FormField>
       </div>
     </Section>
@@ -343,8 +353,8 @@ function TrafficSection({ value, onChange }: { value: NodeFormValues; onChange: 
   );
 }
 
-/** 编辑页面的其余设置：销售、流量与 Incus 连接 */
-export function AdvancedFields({ value, onChange, endpoint }: { value: NodeFormValues; onChange: Setter; endpoint: string }) {
+/** 编辑页面的其余设置：销售、流量与 Proxmox VE 连接 */
+export function AdvancedFields({ value, onChange, endpoint, hasPveToken }: { value: NodeFormValues; onChange: Setter; endpoint: string; hasPveToken?: boolean }) {
   const t = useT();
   const set = useField(value, onChange);
   const [fpError, setFpError] = useState<string | null>(null);
@@ -383,7 +393,7 @@ export function AdvancedFields({ value, onChange, endpoint }: { value: NodeFormV
         </div>
       </Section>
       <TrafficSection value={value} onChange={onChange} />
-      <Section title={t('nodeForm.incus')}>
+      <Section title={t('nodeForm.pve')}>
         <div className={GRID}>
           <FormField label={t('nodeForm.fingerprint')} error={fpError} className="sm:col-span-2">
             <div className="flex gap-1.5">
@@ -394,19 +404,29 @@ export function AdvancedFields({ value, onChange, endpoint }: { value: NodeFormV
             </div>
           </FormField>
           <FormField label={t('nodeForm.poolName')}>
-            <Input value={value.storagePool} onChange={set('storagePool')} />
+            <Input value={value.storagePool} onChange={set('storagePool')} placeholder="local-lvm" />
+          </FormField>
+          <FormField label={t('nodeForm.templateStorage')}>
+            <Input value={value.templateStorage} onChange={set('templateStorage')} placeholder="local" />
           </FormField>
           <FormField label={t('nodeForm.bridge')}>
-            <Input value={value.natNetwork} onChange={set('natNetwork')} />
+            <Input value={value.natNetwork} onChange={set('natNetwork')} placeholder="vmbr1" />
           </FormField>
           <FormField label={t('nodeForm.caddyPort')}>
             <Input type="number" value={value.caddyAdminPort} onChange={set('caddyAdminPort')} />
           </FormField>
-          <FormField label="Project">
-            <Input value={value.project} onChange={set('project')} />
+          <FormField label={t('nodeForm.pveTokenId')} className="sm:col-span-2">
+            <Input value={value.pveTokenId} onChange={set('pveTokenId')} className="font-mono text-xs" placeholder="root@pam!paledove" autoComplete="off" />
           </FormField>
-          <FormField label="Profile">
-            <Input value={value.profile} onChange={set('profile')} />
+          <FormField label={t('nodeForm.pveTokenSecret')} className="sm:col-span-2">
+            <Input
+              type="password"
+              value={value.pveTokenSecret}
+              onChange={set('pveTokenSecret')}
+              className="font-mono text-xs"
+              placeholder={hasPveToken ? t('nodeForm.pveTokenSecretKeep') : t('nodeForm.pveTokenSecretPlaceholder')}
+              autoComplete="new-password"
+            />
           </FormField>
           <FormField label={t('common.sortOrder')}>
             <Input type="number" value={value.sortOrder} onChange={set('sortOrder')} />

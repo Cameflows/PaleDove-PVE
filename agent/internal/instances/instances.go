@@ -1,23 +1,22 @@
 package instances
 
 // 实例资源上报：面板在回复里告知正在查看的实例（实例管理页面打开期间），Agent 每隔几秒通过本机
-// Incus API 读取这些实例的实时状态（CPU 计数、内存、磁盘、网卡计数器等）并上报；面板据此显示
-// 「Agent 上报」的实时数据，不再从面板直接连接 Incus 查询。没有实例被查看时不读取、不上报。
+// Proxmox VE（pvesh）读取这些实例的实时状态（CPU、内存、磁盘、网络计数等）并上报；面板据此显示
+// 「Agent 上报」的实时数据，不再从面板直接轮询 PVE API。没有实例被查看时不读取、不上报。
 
 import (
 	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
-	"net/url"
 	"regexp"
 	"strings"
 	"sync"
 	"time"
 
-	"github.com/paledove/agent/internal/incus"
 	"github.com/paledove/agent/internal/logx"
 	"github.com/paledove/agent/internal/panel"
+	"github.com/paledove/agent/internal/pve"
 )
 
 const (
@@ -30,16 +29,24 @@ const (
 	defaultInstanceInterval = 3 * time.Second
 )
 
-// 实例名称只允许 Incus 合法字符，避免拼接到 API 路径时出现意外
-var instanceNameRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9-]{0,62}$`)
+// 实例名称只允许安全字符
+var instanceNameRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$`)
 
-// Watch 为面板下发的查看列表：实例名称与上报间隔（秒）
+// Target 为面板下发的待采集 PVE 实例目标
+type Target struct {
+	Name string `json:"name"`
+	VMID int    `json:"vmid"`
+	Type string `json:"type"` // "lxc" | "qemu"
+}
+
+// Watch 为面板下发的查看列表：实例目标与上报间隔（秒）
 type Watch struct {
 	Names    []string `json:"names"`
+	Targets  []Target `json:"targets"`
 	Interval int      `json:"interval"`
 }
 
-// instanceStateReport 为一个实例的上报：Incus 的 /1.0/instances/<name>/state 原样转发
+// instanceStateReport 为一个实例的上报
 type instanceStateReport struct {
 	Name  string          `json:"name"`
 	State json.RawMessage `json:"state,omitempty"`
@@ -47,42 +54,41 @@ type instanceStateReport struct {
 }
 
 type Reporter struct {
-	// 单独的 Incus 客户端：上报在独立的 goroutine 中进行，不与主循环共用连接状态
-	incus    *incus.Client
+	pve      *pve.Client
 	mu       sync.Mutex
-	names    []string
+	targets  []Target
 	interval time.Duration
 	until    time.Time
 	running  bool
 }
 
 func New() *Reporter {
-	return &Reporter{incus: incus.New(), interval: defaultInstanceInterval}
+	return &Reporter{pve: pve.New(), interval: defaultInstanceInterval}
 }
 
-// setWatch 更新查看列表（过滤非法名称、限制数量与间隔），返回是否有需要上报的实例
+// setWatch 更新查看列表（过滤非法名称与无效 VMID、限制数量与间隔），返回是否有需要上报的实例
 func (r *Reporter) setWatch(w *Watch) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if w == nil {
-		return len(r.names) > 0 && time.Now().Before(r.until)
+		return len(r.targets) > 0 && time.Now().Before(r.until)
 	}
-	names := make([]string, 0, len(w.Names))
+	targets := make([]Target, 0, len(w.Targets))
 	seen := map[string]bool{}
-	for _, n := range w.Names {
-		if instanceNameRe.MatchString(n) && !seen[n] && len(names) < maxWatchedInstances {
-			seen[n] = true
-			names = append(names, n)
+	for _, t := range w.Targets {
+		if instanceNameRe.MatchString(t.Name) && t.VMID >= 100 && (t.Type == "lxc" || t.Type == "qemu") && !seen[t.Name] && len(targets) < maxWatchedInstances {
+			seen[t.Name] = true
+			targets = append(targets, t)
 		}
 	}
-	r.names = names
+	r.targets = targets
 	interval := time.Duration(w.Interval) * time.Second
 	if interval < minInstanceInterval || interval > maxInstanceInterval {
 		interval = defaultInstanceInterval
 	}
 	r.interval = interval
 	r.until = time.Now().Add(instanceWatchTTL)
-	return len(names) > 0
+	return len(targets) > 0
 }
 
 // MaybeStart 收到面板的查看列表后调用：有需要上报的实例且上报循环未运行时启动
@@ -104,9 +110,9 @@ func (r *Reporter) loop(ctx context.Context, c *panel.Client) {
 	failures := 0
 	for {
 		r.mu.Lock()
-		names := append([]string(nil), r.names...)
+		targets := append([]Target(nil), r.targets...)
 		interval := r.interval
-		expired := len(names) == 0 || time.Now().After(r.until)
+		expired := len(targets) == 0 || time.Now().After(r.until)
 		if expired {
 			r.running = false
 			r.mu.Unlock()
@@ -114,7 +120,7 @@ func (r *Reporter) loop(ctx context.Context, c *panel.Client) {
 		}
 		r.mu.Unlock()
 
-		next, err := r.push(ctx, c, names)
+		next, err := r.push(ctx, c, targets)
 		if err != nil {
 			failures++
 			if failures == 1 || failures%30 == 0 {
@@ -137,25 +143,24 @@ func (r *Reporter) loop(ctx context.Context, c *panel.Client) {
 }
 
 // collect 读取各实例的实时状态
-func (r *Reporter) collect(ctx context.Context, names []string) []instanceStateReport {
-	out := make([]instanceStateReport, 0, len(names))
-	for _, name := range names {
+func (r *Reporter) collect(ctx context.Context, targets []Target) []instanceStateReport {
+	out := make([]instanceStateReport, 0, len(targets))
+	for _, t := range targets {
 		c, cancel := context.WithTimeout(ctx, 5*time.Second)
-		var state json.RawMessage
-		err := r.incus.Get(c, "/1.0/instances/"+url.PathEscape(name)+"/state", &state)
+		state, err := r.pve.GuestState(c, "", t.Type, t.VMID)
 		cancel()
 		if err != nil {
-			out = append(out, instanceStateReport{Name: name, Error: logx.Truncate(err.Error(), 300)})
+			out = append(out, instanceStateReport{Name: t.Name, Error: logx.Truncate(err.Error(), 300)})
 			continue
 		}
-		out = append(out, instanceStateReport{Name: name, State: state})
+		out = append(out, instanceStateReport{Name: t.Name, State: state})
 	}
 	return out
 }
 
 // push 上报一次，返回面板续期后的查看列表（回复签名无效时不采用）
-func (r *Reporter) push(ctx context.Context, c *panel.Client, names []string) (*Watch, error) {
-	body, err := json.Marshal(map[string]any{"states": r.collect(ctx, names)})
+func (r *Reporter) push(ctx context.Context, c *panel.Client, targets []Target) (*Watch, error) {
+	body, err := json.Marshal(map[string]any{"states": r.collect(ctx, targets)})
 	if err != nil {
 		return nil, err
 	}

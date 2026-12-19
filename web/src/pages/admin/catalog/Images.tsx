@@ -1,7 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Cpu, Disc3, ListPlus, Pencil, Plus, Trash } from 'lucide-react';
 import { useState } from 'react';
-import { IMAGE_ARCHES, presetsFor, presetSortOrder, type AdminImageDTO, type ImageArch } from '../../../shared/index';
+import { IMAGE_ARCHES, IMAGE_PROTOCOLS, presetsFor, presetSortOrder, type AdminImageDTO, type ImageArch } from '../../../shared/index';
 import { PageHeader } from '@/components/page';
 import { OsIcon } from '@/components/status';
 import { Button } from '@/components/ui/button';
@@ -24,8 +24,9 @@ function ImageDialog({ image, arch, onClose }: { image?: AdminImageDTO; arch: Im
     name: image?.name ?? '',
     family: image?.family ?? 'debian',
     alias: image?.alias ?? '',
-    server: image?.server ?? 'https://images.linuxcontainers.org',
-    protocol: (image?.protocol ?? 'simplestreams') as 'simplestreams' | 'incus' | 'oci',
+    vmSource: image?.vmSource ?? '',
+    server: image?.server ?? 'https://images.proxmox.com',
+    protocol: (image?.protocol ?? 'pve-auto') as (typeof IMAGE_PROTOCOLS)[number],
     forContainer: image?.forContainer ?? true,
     forVm: image?.forVm ?? true,
     arch: image?.arch ?? arch,
@@ -37,7 +38,7 @@ function ImageDialog({ image, arch, onClose }: { image?: AdminImageDTO; arch: Im
   const set = (k: keyof typeof f) => (e: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement>) => setF({ ...f, [k]: e.target.value });
   const save = useMutation({
     mutationFn: () => {
-      const body = { ...f, sortOrder: Number(f.sortOrder), cloudInit: f.cloudInit || null };
+      const body = { ...f, vmSource: f.vmSource.trim() || null, sortOrder: Number(f.sortOrder), cloudInit: f.cloudInit || null };
       return image ? api.patch(`/admin/images/${image.id}`, body) : api.post('/admin/images', body);
     },
     onSuccess: () => {
@@ -72,18 +73,17 @@ function ImageDialog({ image, arch, onClose }: { image?: AdminImageDTO; arch: Im
             <Input value={f.family} onChange={set('family')} />
           </FormField>
           <FormField label={t('images.alias')} required description={t('images.aliasHint')}>
-            <Input value={f.alias} onChange={set('alias')} className="font-mono text-xs" placeholder="debian/12/cloud" />
+            <Input value={f.alias} onChange={set('alias')} className="font-mono text-xs" placeholder="debian-12-standard" />
           </FormField>
           <FormField label={t('images.protocol')}>
             <Select
               value={f.protocol}
               onChange={(v) => setF({ ...f, protocol: v })}
-              options={[
-                { value: 'simplestreams', label: 'simplestreams' },
-                { value: 'incus', label: 'incus' },
-                { value: 'oci', label: 'oci' },
-              ]}
+              options={IMAGE_PROTOCOLS.map((p) => ({ value: p, label: p }))}
             />
+          </FormField>
+          <FormField label={t('images.vmSource')} description={t('images.vmSourceHint')} className="sm:col-span-2">
+            <Input value={f.vmSource} onChange={set('vmSource')} className="font-mono text-xs" placeholder="9000 / local:import/... / https://...qcow2" />
           </FormField>
           <FormField label={t('images.arch')}>
             <Select
@@ -132,7 +132,18 @@ function PresetDialog({ existing, arch, onClose }: { existing: AdminImageDTO[]; 
     mutationFn: async () => {
       // 按常用镜像列表的位置排序：新加的镜像插到同系列旁边，而不是排在最后
       for (const p of presets.filter((x) => picked.has(x.alias))) {
-        await api.post('/admin/images', { name: p.name, family: p.family, alias: p.alias, arch, forContainer: true, forVm: p.forVm, sortOrder: presetSortOrder(p.alias) });
+        await api.post('/admin/images', {
+          name: p.name,
+          family: p.family,
+          alias: p.alias,
+          vmSource: p.vmSource ?? null,
+          server: 'https://images.proxmox.com',
+          protocol: 'pve-auto',
+          arch,
+          forContainer: true,
+          forVm: p.forVm,
+          sortOrder: presetSortOrder(p.alias),
+        });
       }
     },
     onSuccess: () => {

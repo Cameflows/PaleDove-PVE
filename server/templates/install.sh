@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# PaleDove 节点安装脚本 / PaleDove node installer
+# PaleDove Proxmox VE 节点接入与安装脚本 / PaleDove Proxmox VE node installer
 # 节点：@@PALEDOVE_NODE_NAME@@
-# 本脚本会安装并初始化 Incus（存储池、NAT 网桥、API 端口），信任面板证书，然后回调面板完成注册。
+# 本脚本会检测本机 Proxmox VE，配置 NAT 网桥、存储与内核参数，创建专用 API Token，安装宿主机 Agent，并回调面板完成注册。
 # 回调失败时可在面板点击「验证并连接」。
 set -Eeuo pipefail
 
@@ -9,13 +9,14 @@ PANEL_URL=@@PALEDOVE_PANEL_URL@@
 TOKEN=@@PALEDOVE_TOKEN@@
 LOCALE=@@PALEDOVE_LOCALE@@
 API_PORT=@@PALEDOVE_API_PORT@@
+PVE_NODE=@@PALEDOVE_PVE_NODE@@
 POOL_NAME=@@PALEDOVE_POOL_NAME@@
+TEMPLATE_STORAGE=@@PALEDOVE_TEMPLATE_STORAGE@@
 STORAGE_DRIVER=@@PALEDOVE_STORAGE_DRIVER@@
 STORAGE_SOURCE=@@PALEDOVE_STORAGE_SOURCE@@
 STORAGE_SIZE=@@PALEDOVE_STORAGE_SIZE@@
 NAT_NETWORK=@@PALEDOVE_NAT_NETWORK@@
 NAT_CIDR=@@PALEDOVE_NAT_CIDR@@
-DHCP_RANGE=@@PALEDOVE_DHCP_RANGE@@
 PORT_RANGE=@@PALEDOVE_PORT_RANGE@@
 PUBLIC_IP=@@PALEDOVE_PUBLIC_IP@@
 IPV6_ENABLED=@@PALEDOVE_IPV6_ENABLED@@
@@ -25,12 +26,6 @@ INSTALL_FIREWALL=@@PALEDOVE_INSTALL_FIREWALL@@
 ENABLE_FIREWALL_RULES=@@PALEDOVE_ENABLE_FIREWALL_RULES@@
 DEFAULT_FIREWALL_RULES=$ENABLE_FIREWALL_RULES
 AGENT_AVAILABLE=@@PALEDOVE_AGENT_AVAILABLE@@
-INCUS_SOURCE="${INCUS_SOURCE:-zabbly}"   # zabbly | distro
-
-PANEL_CERT=$(cat <<'PALEDOVE_CERT'
-@@PALEDOVE_PANEL_CERT@@
-PALEDOVE_CERT
-)
 
 info() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
 warn() { printf '\033[1;33m[!]\033[0m %s\n' "$*" >&2; }
@@ -46,16 +41,30 @@ prepare_install_ui "$@"
 . /etc/os-release
 case "${ID:-}" in
   debian|ubuntu) ;;
-  *) die "仅支持 Debian 12+/Ubuntu 22.04+（当前 ${ID:-unknown}）/ only Debian and Ubuntu are supported" ;;
+  *) die "仅支持 Debian / Proxmox VE（当前 ${ID:-unknown}）/ only Debian / Proxmox VE is supported" ;;
 esac
 select_node_action
 dispatch_node_action
 export DEBIAN_FRONTEND=noninteractive
-ARCH=$(dpkg --print-architecture)
+
+command -v pveversion >/dev/null 2>&1 || die "未检测到 Proxmox VE（缺少 pveversion），请先在宿主机安装 Proxmox VE 8+ / Proxmox VE not detected"
+command -v pveum >/dev/null 2>&1 || die "缺少 pveum 命令，请确认 Proxmox VE 环境完整 / missing pveum"
+command -v pvesm >/dev/null 2>&1 || die "缺少 pvesm 命令，请确认 Proxmox VE 环境完整 / missing pvesm"
+systemctl is-active --quiet pvedaemon.service 2>/dev/null || systemctl enable --now pvedaemon.service pveproxy.service >/dev/null 2>&1 || true
+
+# 自动识别本机 PVE 节点名（/etc/pve/local 软链接指向 nodes/<node>）
+DETECTED_PVE_NODE=""
+if [ -L /etc/pve/local ]; then
+  DETECTED_PVE_NODE=$(basename "$(readlink /etc/pve/local)" 2>/dev/null || true)
+fi
+[ -n "$DETECTED_PVE_NODE" ] || DETECTED_PVE_NODE=$(hostname -s 2>/dev/null || hostname)
+if [ -n "$DETECTED_PVE_NODE" ]; then
+  PVE_NODE="$DETECTED_PVE_NODE"
+fi
 
 info "安装基础依赖 / installing base packages"
 apt-get update -y -qq
-apt-get install -y -qq curl ca-certificates gnupg jq openssl iproute2 util-linux >/dev/null
+apt-get install -y -qq curl ca-certificates jq openssl iproute2 util-linux nftables >/dev/null
 configure_installation
 
 # Persist a token-free maintenance entry even when this installer was piped to bash.
@@ -67,70 +76,9 @@ chmod 755 "$MANAGER_FILE"
 mv -f "$MANAGER_FILE" /usr/local/sbin/paledove-node
 ln -sfnT -- /usr/local/sbin/paledove-node /usr/local/bin/paledove
 
-install_incus_zabbly() {
-  mkdir -p /etc/apt/keyrings
-  curl -fsSL --max-time 30 https://pkgs.zabbly.com/key.asc -o /etc/apt/keyrings/zabbly.asc || return 1
-  cat > /etc/apt/sources.list.d/zabbly-incus-stable.sources <<EOF
-Enabled: yes
-Types: deb
-URIs: https://pkgs.zabbly.com/incus/stable
-Suites: ${VERSION_CODENAME}
-Components: main
-Architectures: ${ARCH}
-Signed-By: /etc/apt/keyrings/zabbly.asc
-EOF
-  apt-get update -y -qq && apt-get install -y -qq incus >/dev/null
-}
-
-install_incus_distro() {
-  apt-get install -y -qq incus >/dev/null || return 1
-  # 发行版软件包的虚拟机支持需要单独安装 QEMU / UEFI 固件
-  if [ -e /dev/kvm ]; then
-    case "$ARCH" in
-      amd64) apt-get install -y -qq qemu-system-x86 ovmf >/dev/null || warn "QEMU 安装失败，KVM 实例将不可用" ;;
-      arm64) apt-get install -y -qq qemu-system-arm qemu-efi-aarch64 >/dev/null || warn "QEMU 安装失败，KVM 实例将不可用" ;;
-    esac
-    apt-get install -y -qq incus-agent >/dev/null 2>&1 || true
-  fi
-}
-
-if command -v incus >/dev/null 2>&1; then
-  info "检测到已安装 Incus / Incus already installed"
-else
-  info "安装 Incus（来源：$INCUS_SOURCE）/ installing Incus"
-  if [ "$INCUS_SOURCE" = "zabbly" ]; then
-    install_incus_zabbly || { warn "Zabbly 源不可用，改用系统软件源 / falling back to distro packages"; rm -f /etc/apt/sources.list.d/zabbly-incus-stable.sources; apt-get update -y -qq; install_incus_distro || die "Incus 安装失败"; }
-  else
-    install_incus_distro || die "Incus 安装失败（系统源中没有 incus，可设置 INCUS_SOURCE=zabbly）"
-  fi
-fi
-systemctl enable --now incus.socket incus.service >/dev/null 2>&1 || true
-[ -e /dev/kvm ] || warn "未检测到 /dev/kvm，该节点无法运行 KVM 实例 / no /dev/kvm: KVM instances unavailable"
-
-info "安装存储工具（$STORAGE_DRIVER）/ installing storage tools"
-case "$STORAGE_DRIVER" in
-  btrfs) apt-get install -y -qq btrfs-progs >/dev/null ;;
-  lvm) apt-get install -y -qq lvm2 thin-provisioning-tools >/dev/null ;;
-esac
-if [ "$STORAGE_DRIVER" = "zfs" ] && ! command -v zfs >/dev/null 2>&1; then
-  if [ "$ID" = "debian" ]; then
-    # Debian 的 ZFS 位于 contrib 仓库，需要 DKMS 编译内核模块
-    if [ -f /etc/apt/sources.list.d/debian.sources ]; then
-      sed -i -E '/^Components:/{/contrib/!s/$/ contrib/}' /etc/apt/sources.list.d/debian.sources
-    fi
-    if [ -f /etc/apt/sources.list ]; then
-      sed -i -E '/^deb /{/contrib/!s/ main/ main contrib/}' /etc/apt/sources.list
-    fi
-    apt-get update -y -qq
-    apt-get install -y -qq "linux-headers-$(uname -r)" zfs-dkms zfsutils-linux >/dev/null || die "ZFS 安装失败，建议改用 btrfs 存储池"
-    modprobe zfs || die "ZFS 内核模块加载失败"
-  else
-    apt-get install -y -qq zfsutils-linux >/dev/null || die "ZFS 安装失败，建议改用 btrfs 存储池"
-  fi
-fi
+[ -e /dev/kvm ] || warn "未检测到 /dev/kvm，该节点无法运行 KVM 虚拟机 / no /dev/kvm: KVM VMs unavailable"
 
 # 检测公网 IPv6（开启转发之前，避免路由通告被忽略后丢失默认路由）
-# 未开启 IPv6 的系统上 ip -6 会失败，不影响安装
 V6_IF=$(ip -6 route show default 2>/dev/null | awk '{for (i = 1; i < NF; i++) if ($i == "dev") {print $(i + 1); exit}}' || true)
 if [ -n "$IPV6_PARENT" ]; then V6_IF="$IPV6_PARENT"; fi
 V6_ADDR=""
@@ -149,13 +97,11 @@ kernel.keys.maxkeys = 2000
 EOF
 if [ -n "$V6_IF" ]; then
   V6_KEY=${V6_IF//./\/}
-  # 开启转发后仍接受路由通告；IPv6 模式下为实例的 routed 网卡代答 NDP
   printf 'net.ipv6.conf.%s.accept_ra = 2\n' "$V6_KEY" >> /etc/sysctl.d/90-paledove.conf
   if [ "$IPV6_ENABLED" = "1" ]; then
     printf 'net.ipv6.conf.%s.proxy_ndp = 1\n' "$V6_KEY" >> /etc/sysctl.d/90-paledove.conf
   fi
 fi
-# Incus 的 routed 网卡（实例公网 IPv6）启动前会检查全局的 proxy_ndp
 if [ "$IPV6_ENABLED" = "1" ]; then
   printf 'net.ipv6.conf.all.proxy_ndp = 1\n' >> /etc/sysctl.d/90-paledove.conf
 fi
@@ -169,79 +115,105 @@ if [ "$IPV6_ENABLED" = "1" ]; then
   fi
 fi
 
-pool_config() {
+# 检查/配置 PVE 存储池
+if pvesm status --storage "$POOL_NAME" >/dev/null 2>&1; then
+  info "复用已有 Proxmox VE 存储 $POOL_NAME / reusing existing PVE storage $POOL_NAME"
+else
+  info "配置 Proxmox VE 存储 $POOL_NAME（$STORAGE_DRIVER）/ configuring PVE storage"
   case "$STORAGE_DRIVER" in
     dir)
-      if [ -n "$STORAGE_SOURCE" ]; then mkdir -p "$STORAGE_SOURCE"; printf '    source: %s\n' "$(jq -Rn --arg value "$STORAGE_SOURCE" '$value')"; else printf '    {}\n'; fi ;;
-    *)
-      if [ -n "$STORAGE_SOURCE" ]; then printf '    source: %s\n' "$(jq -Rn --arg value "$STORAGE_SOURCE" '$value')"; else printf '    size: %s\n' "$(jq -Rn --arg value "$STORAGE_SIZE" '$value')"; fi ;;
+      DIR_PATH="${STORAGE_SOURCE:-/var/lib/paledove/storage/$POOL_NAME}"
+      mkdir -p "$DIR_PATH"
+      pvesm add dir "$POOL_NAME" --path "$DIR_PATH" --content images,rootdir
+      ;;
+    btrfs)
+      DIR_PATH="${STORAGE_SOURCE:-/var/lib/paledove/storage/$POOL_NAME}"
+      mkdir -p "$DIR_PATH"
+      pvesm add btrfs "$POOL_NAME" --path "$DIR_PATH" --content images,rootdir
+      ;;
+    zfspool)
+      [ -n "$STORAGE_SOURCE" ] || die "zfspool 存储需要填写已有 ZFS 池名 / zfspool requires an existing ZFS pool name"
+      pvesm add zfspool "$POOL_NAME" --pool "$STORAGE_SOURCE" --content images,rootdir
+      ;;
+    lvm)
+      [ -n "$STORAGE_SOURCE" ] || die "lvm 存储需要填写已有卷组名 / lvm requires an existing volume group"
+      pvesm add lvm "$POOL_NAME" --vgname "$STORAGE_SOURCE" --content images,rootdir
+      ;;
+    lvmthin)
+      if [[ "$STORAGE_SOURCE" == */* ]]; then
+        pvesm add lvmthin "$POOL_NAME" --vgname "${STORAGE_SOURCE%%/*}" --thinpool "${STORAGE_SOURCE#*/}" --content images,rootdir
+      elif [ -n "$STORAGE_SOURCE" ]; then
+        pvesm add lvmthin "$POOL_NAME" --vgname pve --thinpool "$STORAGE_SOURCE" --content images,rootdir
+      else
+        die "lvmthin 存储需要填写 卷组/精简池（如 pve/data）/ lvmthin requires vg/thinpool"
+      fi
+      ;;
   esac
-}
+fi
 
-if [ -z "$(incus storage list -f csv 2>/dev/null)" ]; then
-  info "初始化 Incus（存储池 $POOL_NAME / 网络 $NAT_NETWORK $NAT_CIDR）/ initializing Incus"
-  {
-    cat <<EOF
-config:
-  core.https_address: "[::]:${API_PORT}"
-networks:
-- name: "${NAT_NETWORK}"
-  type: bridge
-  config:
-    ipv4.address: "${NAT_CIDR}"
-    ipv4.nat: "true"
-    ipv4.dhcp.ranges: "${DHCP_RANGE}"
-    ipv6.address: none
-storage_pools:
-- name: "${POOL_NAME}"
-  driver: "${STORAGE_DRIVER}"
-  config:
+# 确保模板存储支持 vztmpl / iso / snippets / import（云镜像导入与 cloud-init 片段需要）
+if pvesm status --storage "$TEMPLATE_STORAGE" >/dev/null 2>&1; then
+  info "更新模板存储 $TEMPLATE_STORAGE 的内容类型（支持 LXC 模板、Cloud-Init 片段与云镜像导入）"
+  pvesm set "$TEMPLATE_STORAGE" --content iso,vztmpl,backup,snippets,import >/dev/null 2>&1 \
+    || pvesm set "$TEMPLATE_STORAGE" --content iso,vztmpl,backup,snippets >/dev/null 2>&1 \
+    || warn "未能自动更新 $TEMPLATE_STORAGE 的内容类型，请确认已启用 vztmpl / snippets / import"
+fi
+
+# 配置 NAT 网桥（默认 vmbr1）
+if [ -n "$NAT_NETWORK" ] && [ -n "$NAT_CIDR" ]; then
+  if ip link show dev "$NAT_NETWORK" >/dev/null 2>&1 && ip -4 addr show dev "$NAT_NETWORK" | grep -q 'inet '; then
+    info "检测到已有 NAT 网桥 $NAT_NETWORK，保留现有网络配置 / reusing existing bridge $NAT_NETWORK"
+  else
+    info "配置 NAT 网桥 $NAT_NETWORK（$NAT_CIDR）/ configuring NAT bridge $NAT_NETWORK"
+    mkdir -p /etc/network/interfaces.d
+    if ! grep -Eq '^[[:space:]]*source[[:space:]]+/etc/network/interfaces\.d/\*' /etc/network/interfaces 2>/dev/null; then
+      printf '\nsource /etc/network/interfaces.d/*\n' >> /etc/network/interfaces
+    fi
+    cat > /etc/network/interfaces.d/paledove-nat <<EOF
+# Managed by PaleDove (NAT bridge for LXC / KVM instances)
+auto ${NAT_NETWORK}
+iface ${NAT_NETWORK} inet static
+    address ${NAT_CIDR}
+    bridge-ports none
+    bridge-stp off
+    bridge-fd 0
 EOF
-    pool_config
-    cat <<EOF
-profiles:
-- name: default
-  devices:
-    root:
-      path: /
-      pool: "${POOL_NAME}"
-      type: disk
-    eth0:
-      name: eth0
-      network: "${NAT_NETWORK}"
-      type: nic
-EOF
-  } | incus admin init --preseed
-else
-  info "Incus 已初始化，跳过存储池创建 / Incus already initialized"
-  incus config set core.https_address "[::]:${API_PORT}"
-  if ! incus network show "$NAT_NETWORK" >/dev/null 2>&1; then
-    incus network create "$NAT_NETWORK" ipv4.address="$NAT_CIDR" ipv4.nat=true ipv4.dhcp.ranges="$DHCP_RANGE" ipv6.address=none
-  fi
-  if ! incus storage show "$POOL_NAME" >/dev/null 2>&1; then
-    if [ -n "$STORAGE_SOURCE" ]; then
-      incus storage create "$POOL_NAME" "$STORAGE_DRIVER" source="$STORAGE_SOURCE"
-    elif [ "$STORAGE_DRIVER" = "dir" ]; then
-      incus storage create "$POOL_NAME" dir
+    if command -v ifreload >/dev/null 2>&1; then
+      ifreload -a || ifup "$NAT_NETWORK" || warn "网桥热加载失败，请检查 /etc/network/interfaces"
     else
-      incus storage create "$POOL_NAME" "$STORAGE_DRIVER" size="$STORAGE_SIZE"
+      ifup "$NAT_NETWORK" || warn "网桥启动失败，请检查 /etc/network/interfaces"
     fi
   fi
+  # 初始化基础出站 NAT（Agent 启动后会按面板端口映射接管并原子刷新 inet paledove_nat 表）
+  nft -f - <<EOF || true
+table inet paledove_nat
+delete table inet paledove_nat
+table inet paledove_nat {
+  chain prerouting {
+    type nat hook prerouting priority dstnat; policy accept;
+  }
+  chain postrouting {
+    type nat hook postrouting priority srcnat; policy accept;
+    ip saddr ${NAT_CIDR} oifname != "${NAT_NETWORK}" masquerade
+    ip saddr ${NAT_CIDR} ip daddr ${NAT_CIDR} masquerade
+  }
+}
+EOF
 fi
 
-info "信任面板证书 / trusting the panel certificate"
-CERT_FILE=$(mktemp)
-printf '%s\n' "$PANEL_CERT" > "$CERT_FILE"
-PANEL_FP=$(openssl x509 -in "$CERT_FILE" -noout -fingerprint -sha256 | cut -d= -f2 | tr -d ':' | tr 'A-F' 'a-f')
-if incus config trust list -f csv 2>/dev/null | tr 'A-F' 'a-f' | grep -q "${PANEL_FP:0:12}"; then
-  info "面板证书已在信任列表中 / already trusted"
-else
-  incus config trust add-certificate "$CERT_FILE" --name paledove-panel
-fi
-rm -f "$CERT_FILE"
+info "创建 Proxmox VE API Token / creating Proxmox VE API token"
+TOKEN_NAME="paledove-$(openssl rand -hex 4)"
+TOKEN_JSON=$(pveum user token add root@pam "$TOKEN_NAME" --privsep 0 --comment "Managed by PaleDove panel" --output-format json) \
+  || die "创建 Proxmox VE API Token 失败 / failed to create PVE API token"
+PVE_TOKEN_ID=$(jq -er '."full-tokenid" // empty' <<<"$TOKEN_JSON")
+PVE_TOKEN_SECRET=$(jq -er '.value // empty' <<<"$TOKEN_JSON")
+[ -n "$PVE_TOKEN_ID" ] && [ -n "$PVE_TOKEN_SECRET" ] || die "未能解析 Proxmox VE API Token / failed to parse PVE API token"
+mkdir -p /etc/paledove
+( umask 077; printf '%s\n' "$PVE_TOKEN_ID" > /etc/paledove/pve-token-id )
 
-SERVER_CERT=/var/lib/incus/server.crt
-[ -f "$SERVER_CERT" ] || SERVER_CERT=$(find /var/lib/incus -maxdepth 1 -name 'cluster.crt' | head -n1)
+SERVER_CERT="/etc/pve/local/pve-ssl.pem"
+[ -f "$SERVER_CERT" ] || SERVER_CERT="/etc/pve/nodes/${PVE_NODE}/pve-ssl.pem"
+[ -f "$SERVER_CERT" ] || die "未找到 Proxmox VE 服务端证书 ($SERVER_CERT) / PVE SSL certificate not found"
 SERVER_FP=$(openssl x509 -in "$SERVER_CERT" -noout -fingerprint -sha256 | cut -d= -f2 | tr -d ':' | tr 'A-F' 'a-f')
 
 if [ -z "$PUBLIC_IP" ]; then
@@ -265,7 +237,7 @@ install_rfw() {
     download=$(mktemp /root/rfw/.rfw.XXXXXX)
     if ! curl -fsSL --connect-timeout 15 --max-time 120 --retry 2 "$url" -o "$download"; then
       rm -f "$download"
-      warn "RFW 下载失败，继续完成 Incus 安装 / RFW download failed"
+      warn "RFW 下载失败，继续完成 Proxmox VE 节点配置 / RFW download failed"
       return 0
     fi
     chmod 755 "$download"
@@ -278,7 +250,6 @@ install_rfw() {
   iface=$RFW_INTERFACE
   [ -n "$iface" ] || iface=$(ip route get 1.1.1.1 2>/dev/null | awk '{for (i = 1; i < NF; i++) if ($i == "dev") {print $(i + 1); exit}}' || true)
   [[ "$iface" =~ ^[A-Za-z0-9_.:-]{1,15}$ ]] || { warn "无法检测 RFW 网卡，跳过规则启用 / cannot detect RFW interface"; return 0; }
-  # Only allowlisted protocol flags, ISO country codes and a validated interface enter the service file.
   if [ "${#RFW_FLAGS[@]}" -gt 0 ]; then printf -v args ' %s' "${RFW_FLAGS[@]}"; fi
   cat > /etc/systemd/system/rfw.service <<EOF
 [Unit]
@@ -302,12 +273,12 @@ EOF
   if systemctl is-active --quiet rfw 2>/dev/null; then
     info "RFW 规则已启用：$RFW_SUMMARY_RULES；$RFW_SUMMARY_GEO；端口日志=$RFW_LOG_PORT_ACCESS；网卡=$iface"
   else
-    warn "RFW 未能运行，Incus 网络规则仍会继续配置 / RFW is not active"
+    warn "RFW 未能运行，Proxmox VE 网络规则仍会继续配置 / RFW is not active"
   fi
 }
 
 if [ "$ENABLE_FIREWALL_RULES" = "1" ] && command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: active"; then
-  info "配置 UFW Incus 网络规则 / configuring UFW Incus rules"
+  info "配置 UFW Proxmox VE 网络规则 / configuring UFW Proxmox VE rules"
   SSH_PORT=${SSH_CONNECTION:-}
   SSH_PORT=${SSH_PORT##* }
   [[ "$SSH_PORT" =~ ^[0-9]{1,5}$ ]] || SSH_PORT=22
@@ -320,14 +291,8 @@ if [ "$ENABLE_FIREWALL_RULES" = "1" ] && command -v ufw >/dev/null 2>&1 && ufw s
   ufw route allow out on "$NAT_NETWORK" >/dev/null
 fi
 install_rfw
-if command -v docker >/dev/null 2>&1; then
-  warn "检测到 Docker：Docker 会将 FORWARD 链默认策略设为 DROP，可能导致实例无法联网 / Docker may break Incus networking"
-fi
 
-@@PALEDOVE_AGENT_INSTALL@@INCUS_VERSION=$(incus version 2>/dev/null | awk -F': ' '/Server version/ {print $2}')
-# Read back the installed configuration, including a pool reused from an earlier installation.
-POOL_STATE=$(incus storage list -f json | jq -ce --arg name "$POOL_NAME" '.[] | select(.name == $name)')
-read_pool_settings "$POOL_STATE"
+@@PALEDOVE_AGENT_INSTALL@@PVE_VERSION=$(pveversion 2>/dev/null | awk -F/ '/pve-manager/ {print $2}')
 AGENT_INSTALLED=false
 FIREWALL_INSTALLED=false
 FIREWALL_ACTIVE=false
@@ -339,11 +304,15 @@ PAYLOAD=$(jq -n \
   --arg token "$TOKEN" \
   --arg fingerprint "$SERVER_FP" \
   --arg publicIp "$PUBLIC_IP" \
+  --arg pveNode "$PVE_NODE" \
+  --arg pveTokenId "$PVE_TOKEN_ID" \
+  --arg pveTokenSecret "$PVE_TOKEN_SECRET" \
   --arg hostname "$(hostname)" \
-  --arg version "$INCUS_VERSION" \
+  --arg version "$PVE_VERSION" \
   --arg ipv6Address "$V6_ADDR" \
   --arg ipv6Interface "$V6_IF" \
   --arg storagePool "$POOL_NAME" \
+  --arg templateStorage "$TEMPLATE_STORAGE" \
   --arg storageDriver "$STORAGE_DRIVER" \
   --arg storageSource "$STORAGE_SOURCE" \
   --arg storageSize "$STORAGE_SIZE" \
@@ -351,15 +320,14 @@ PAYLOAD=$(jq -n \
   --argjson installFirewall "$FIREWALL_INSTALLED" \
   --argjson enableFirewallRules "$FIREWALL_ACTIVE" \
   --argjson port "$API_PORT" \
-  '{token: $token, fingerprint: $fingerprint, publicIp: $publicIp, port: $port, hostname: $hostname, version: $version, ipv6Address: $ipv6Address, ipv6Interface: $ipv6Interface,
-    storagePool: $storagePool, storageDriver: $storageDriver, storageSource: $storageSource, storageSize: $storageSize,
+  '{token: $token, fingerprint: $fingerprint, publicIp: $publicIp, port: $port, pveNode: $pveNode, pveTokenId: $pveTokenId, pveTokenSecret: $pveTokenSecret, hostname: $hostname, version: $version, ipv6Address: $ipv6Address, ipv6Interface: $ipv6Interface,
+    storagePool: $storagePool, templateStorage: $templateStorage, storageDriver: $storageDriver, storageSource: $storageSource, storageSize: $storageSize,
     installAgent: $installAgent, installFirewall: $installFirewall, enableFirewallRules: $enableFirewallRules}')
-info "Incus 服务端证书指纹 / server fingerprint: $SERVER_FP"
-# 回调失败不影响安装结果：可在面板点击「验证并连接」完成接入
+info "Proxmox VE 节点：$PVE_NODE | 服务端证书指纹 / server fingerprint: $SERVER_FP"
 if RESPONSE=$(curl -fsS --max-time 60 -X POST "$PANEL_URL/api/agent/nodes/register" -H 'content-type: application/json' -H "x-locale: $LOCALE" --data "$PAYLOAD"); then
   echo "$RESPONSE" | jq -r '.message // .'
 else
-  warn "无法回调面板（$PANEL_URL），请回到面板点击「验证并连接」/ could not reach the panel, click \"Verify & connect\" in the panel"
+  warn "无法回调面板（$PANEL_URL），请回到面板填写 API Token（$PVE_TOKEN_ID）并点击「验证并连接」/ could not reach the panel"
 fi
 info "安装完成，请确认面板可以访问本机 TCP $API_PORT 端口 / done, make sure the panel can reach TCP $API_PORT"
 info '节点管理快捷命令：sudo paledove（兼容 paledove-node，不需要面板令牌）'

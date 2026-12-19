@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -10,11 +11,31 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/paledove/agent/internal/buildinfo"
 	"github.com/paledove/agent/internal/config"
 	"github.com/paledove/agent/internal/panel"
 )
+
+func TestReportCancellationStopsVersionProbe(t *testing.T) {
+	a := New(config.Config{})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	a.pve.Run = func(probe context.Context, name string, args ...string) ([]byte, error) {
+		cancel()
+		select {
+		case <-probe.Done():
+			return nil, probe.Err()
+		case <-time.After(time.Second):
+			t.Fatal("version probe did not stop with report")
+			return nil, nil
+		}
+	}
+	if _, err := a.report(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected canceled report, got %v", err)
+	}
+}
 
 // 上报：携带令牌、上报协议版本，并采用面板返回的上报间隔
 func TestReport(t *testing.T) {

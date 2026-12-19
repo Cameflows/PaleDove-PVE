@@ -2,11 +2,10 @@
 
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
-PaleDove is an IDC panel for selling and managing Incus instances: LXC NAT, KVM NAT and KVM with a dedicated IPv4. It is a pnpm monorepo (Node ≥ 22.12, pnpm 10):
+PaleDove is an IDC panel for selling and managing Proxmox VE instances: LXC NAT, KVM NAT and KVM with a dedicated IPv4:
 
-- `server` – Fastify 5 API plus the BullMQ worker, using Prisma 7 (PostgreSQL) and Redis.
-- `web` – React 19, Rsbuild, Base UI, Tailwind v4 and TanStack Query.
-- `server/src/shared` – DTO types, enums, enum labels and browser-compatible pure helpers used by both apps. The frontend imports them through `web/src/shared/index.ts`. Keep a single source of truth, with no Node.js-only imports or separate workspace package.
+- `server` – Rust backend built on **Axum 0.8 + Tokio + SQLx 0.8** (pure-Rust TLS via `rustls` + `ring`, zero OpenSSL), supporting both PostgreSQL (`_prisma_migrations` compatible) and SQLite (`server/data/dev.db`), plus Redis or in-process `memory://` KV/queue (`data/memory-redis.json`).
+- `web` – React 19, Rsbuild, Base UI, Tailwind v4 and TanStack Query (pnpm 10, Node ≥ 22.12). Shared DTO types, enums and browser helpers live in `web/src/shared/`.
 - `agent` – the host agent (Go, standard library only). It reports live host status to `/api/agent/nodes/report` and applies VM CPU limits, auto-upgrades, runs node tests, reports instance stats and applies smart-routing egresses. Entry point `cmd/paledove-agent`; one package per feature under `internal/`. Production uses `AGENT_RELEASE_REPOSITORY` to proxy this project's GitHub `agent-v*` releases through the panel with verified caches; heartbeats only read cached metadata. Without a release repository, `pnpm build:agent` provides local files in `agent/dist/` (`AGENT_DIST`). See `docs/AGENT_RELEASE.md`. Test it with `pnpm test:agent`.
 
 The README (in Chinese) is the feature and deployment reference.
@@ -14,18 +13,17 @@ The README (in Chinese) is the feature and deployment reference.
 ## Commands
 
 ```bash
-pnpm dev                 # server (tsx watch) + web (rsbuild, :5180, proxies /api to API_URL or 127.0.0.1:3000)
-pnpm typecheck           # tsc --noEmit in every package; the main correctness gate
-pnpm test                # vitest in server (web has no tests)
-cd server && npx vitest run test/payments.test.ts     # single file
-cd server && npx vitest run -t "fee"                  # by test name
-pnpm db:migrate          # dev: PG → prisma migrate dev; SQLite → regenerate sqlite schema + db push
-pnpm db:deploy           # prod: prisma migrate deploy (SQLite: db push)
+pnpm dev                 # Rust server (cargo run) + web (rsbuild, :5180, proxies /api to API_URL or 127.0.0.1:3000)
+pnpm typecheck           # web tsc --noEmit + server cargo check
+pnpm test                # Rust unit & integration tests (cargo test --manifest-path server/Cargo.toml)
+cd server && cargo test -- --nocapture                # run Rust tests directly
+pnpm db:migrate          # SQLite schema init / PostgreSQL migrations (migrations/)
+pnpm db:deploy           # release binary migrate (SQLite or PostgreSQL)
 pnpm db:seed             # admin user + default images (SEED_DEMO=true adds mock nodes/plans)
-pnpm i18n:tw             # regenerate zh-TW dictionaries (web + server) from zh-CN via OpenCC
-pnpm build               # web then server (esbuild → server/dist/index.js); no Go needed
-pnpm start               # builds missing web/server artifacts, then serves the frontend and API on the backend port
-pnpm test:startup        # Node.js startup build checks (including legacy SQLite bundles)
+pnpm db:init-admin       # create initial admin if no admin exists
+pnpm i18n:tw             # regenerate zh-TW dictionaries (web/src/i18n/zh-TW.ts + server/locales/zh-TW.json) from zh-CN via OpenCC
+pnpm build               # web (web/dist) then server (cargo build --release → server/target/release/paledove-server)
+pnpm start               # run release Rust server serving web/dist and /api
 pnpm build:agent:release # build standalone GitHub Agent release assets (requires Go)
 ```
 
@@ -33,111 +31,73 @@ pnpm build:agent:release # build standalone GitHub Agent release assets (require
 
 Copy `server/.env.example` to `server/.env`. It defaults to development mode, SQLite, memory Redis, HTTP cookies and mock demo data:
 
-- `DATABASE_URL=file:./data/dev.db` switches the server to SQLite (`lib/prisma.ts` → `lib/prisma-sqlite.ts`).
-- `REDIS_URL=memory://` switches to an in-process Redis replacement and job queue (`lib/memory-redis.ts`, `jobs/memory-queue.ts`), persisted to `data/memory-redis.json`.
+- `DATABASE_URL=file:./data/dev.db` switches the server to SQLite (`src/db/mod.rs`, `sql/sqlite_init.sql`).
+- `REDIS_URL=memory://` switches to an in-process Redis replacement (`src/kv/mod.rs`), persisted to `data/memory-redis.json`.
 
-Docker reads the root `.env` (copy `.env.example`) and uses external PostgreSQL/Redis. Node.js commands run in `server/` and read `server/.env`; the root Docker configuration does not override it. Keep existing secrets and local databases when adjusting configuration. `pnpm start` supports SQLite through the separately built `dist/prisma-sqlite.js`; the PostgreSQL container does not install the SQLite adapter.
+Docker reads the root `.env` (copy `.env.example`) and uses external PostgreSQL/Redis. Local Rust server runs in `server/` and reads `server/.env`. Keep existing secrets and local databases when adjusting configuration.
 
-Docker startup runs `dist/init-admin.js` after migrations. `services/admin-init.ts` creates the first administrator from environment variables only when the database has no administrators. If any administrator exists, it skips all credential validation and comparison and leaves the account unchanged, even when the environment credentials differ. The seed command uses the same helper. There is no administrator password reset command.
-
-How the SQLite schema works:
-
-- `scripts/sqlite-schema.mjs` derives `prisma/sqlite/schema.prisma` from the PostgreSQL schema.
-- Never edit the derived schema directly.
-- Code has to stay compatible with both databases. Use `containsInsensitive()` and `skipDuplicates` from `lib/prisma.ts` instead of the `mode: 'insensitive'` / `skipDuplicates` options.
+Docker startup runs `paledove-server migrate` and `paledove-server init-admin` before `paledove-server start`. `services/admin_init.rs` creates the first administrator from environment variables only when the database has no administrators. If any administrator exists, it skips all credential validation and comparison and leaves the account unchanged.
 
 Mock nodes:
 
-- A node whose endpoint is `mock://<name>` uses `incus/mock.ts`.
-- Instance state is kept in Redis and metrics are random, so you can exercise every flow without a real Incus host.
+- A node whose endpoint is `mock://<name>` uses `src/pve/mock.rs`.
+- Instance state is kept in KV/Redis and metrics are simulated, so you can exercise every flow without a real Proxmox VE host.
 
 ## Schema changes
 
-1. Edit `server/prisma/schema.prisma`, which is the PostgreSQL source of truth.
-2. Hand-write a PostgreSQL migration at `prisma/migrations/<yyyymmddhhmmss>_<name>/migration.sql`. When you develop on SQLite, `db:migrate` only runs `db push`, so it never generates this file for you.
-3. Run `pnpm db:migrate`. It runs `prisma generate` for both clients; generated code lives in `src/generated/prisma` and `src/generated/prisma-sqlite`.
+1. Update `server/sql/sqlite_init.sql` (for SQLite) and add a PostgreSQL migration at `server/migrations/<yyyymmddhhmmss>_<name>/migration.sql` (recorded in `_prisma_migrations` for full compatibility).
+2. Run `pnpm db:migrate`.
 
-Additive changes are safe to push. Get the user's explicit consent before any push that drops or alters data.
+Additive changes are safe to apply. Get the user's explicit consent before any migration that drops or alters data.
 
 ## Server architecture (`server/src`)
 
 **Wiring**
 
-- `app.ts` registers the plugins:
-  - the locale hook;
-  - `plugins/session.ts`: Redis sessions storing a SHA-256 of the cookie token, plus API tokens;
-  - `plugins/maintenance.ts`: maintenance-mode gating.
-- `app.ts` also registers every route module, and in production it serves `WEB_DIST` as an SPA.
-- `index.ts` starts the API and/or the worker according to `RUN_API` and `RUN_WORKER`.
+- `main.rs` parses CLI subcommands (`start` default, `migrate`, `seed`, `init-admin`), initializes `AppConfig`, `Db`, `KvStore`, `AppState`, starts the Tokio task worker & cron scheduler (`jobs/mod.rs`) when `RUN_WORKER=true`, and serves the Axum router (`routes/mod.rs`) when `RUN_API=true`.
+- `middleware/mod.rs` handles locale resolution, sessions (`pd_sid` SHA-256 in Redis/KV), API tokens (`pd_`), CSRF (`x-requested-with`), maintenance gating, and security headers.
+- `routes/mod.rs` merges all `/api/...` route modules, `/themes/{short}/{*sub_path}`, `/__builtin`, and the SPA/custom-theme fallback serving `WEB_DIST`.
 
 **Routes** (`routes/`, admin routes under `routes/admin/`)
 
-- Each module is a Fastify plugin that declares full `/api/...` paths.
-- A module guards itself with `app.addHook('preHandler', adminGuard | authGuard | consoleGuard)` from `lib/http.ts`.
-- Request input is validated with `parse(zodSchema, req.body)`.
-- `consoleGuard` blocks admins from user-only console features. Admins act on users through `/api/admin/...` or impersonation.
-- `instanceDetailRoutes` is registered twice: once for users and once under `/api/admin/instances` with `{ admin: true }`.
+- Extractors (`AuthUser`, `ConsoleUser`, `AdminUser`, `OwnSessionUser`, `ReqCtx`) guard routes and enforce role boundaries (`ConsoleUser` blocks admins from user-only console features unless impersonating).
+- `instances.rs` mounts shared detail subroutes for both `/api/instances` and `/api/admin/instances`.
 
 **Errors**
 
-- Throw `AppError` or its helpers (`badRequest`, `notFound`, `conflict`, `forbidden`, `paymentRequired`) from `lib/errors.ts`.
-- The central error handler in `app.ts` maps the following to `{ error, message, details }`:
-  - `AppError`;
-  - `ZodError`;
-  - Prisma P2025, P2002 and P2003;
-  - `IncusError` (returned as 502).
-- Zod messages may be server i18n keys; they are translated per request.
+- Return `AppError` (`bad_request`, `not_found`, `conflict`, `forbidden`, `payment_required`, `unauthorized`) from `src/error.rs`, serialized as `{ error, message, details }`.
 
 **i18n (server)**
 
-- Every user-facing message goes through `t('key', vars)` (`i18n/index.ts`). Keys live in `i18n/zh-CN.ts` and `i18n/en.ts`.
-- `zh-TW.ts` is generated by `pnpm i18n:tw`, so never hand-edit it.
-- Locale resolution order: the `x-locale` header, then the account preference, then `Accept-Language`.
-- Background jobs run in the locale of the instance owner.
+- User-facing messages live in `server/locales/{zh-CN,zh-TW,en}.json` and are embedded at compile time via `src/i18n.rs`.
+- `zh-TW.json` is generated by `pnpm i18n:tw`, so never hand-edit it.
+- Background jobs run in the locale of the instance owner via task-local `run_with_locale`.
 
 **Business logic**
 
-- Business logic lives in `services/`; routes should stay thin. Key services:
-  - `billing.ts` handles purchase, placement and renewals.
-  - `operations.ts` runs instance operations as tasks.
-  - `payments/` holds payment channels, callbacks and crediting (`payments.ts`) plus the gateway clients (`epay`, `stripe`, `heleket`) and exchange rates (`fx`).
-  - `lifecycle.ts` handles expiry, suspension, deletion and traffic cycles.
-  - `metrics.ts` polls `GET /1.0/instances?recursion=2` once a minute.
-  - `caddy.ts` pushes the full config to the host's Caddy over mTLS.
-  - `agent/` holds the host bootstrap and install template parameter mapping (`install-script.ts`), agent tokens and host reports (`agent.ts`), and the agent binaries (`agent-binary.ts`). Shell templates live in `server/templates/` and are read fresh on every download by `src/install-template.ts`, both from source and the production bundle. Deploy `templates/` alongside `dist/`. Agent install token refresh invalidates the previous unconsumed token for that node; running credentials rotate only when a token is redeemed.
-  - `mail/` holds SMTP sending, mail templates and business notices; `realname/` holds real-name verification.
-  - `node-ops.ts` lists a host's live Incus instances (registered / leftover / other / missing) and diffs them against the panel baseline. It also implements the `SYNC_BASELINE` and `REPAIR_NETWORK` tasks.
-- DTO conversion is centralised in `services/serializers.ts` (`toPlan`, `toNode`, `toAdminUser`, …), which returns the types defined in `server/src/shared/types.ts`.
+- Business logic lives in `src/services/`; routes stay thin (`billing`, `operations`, `payments/`, `lifecycle`, `metrics`, `caddy`, `agent/`, `mailer`, `realname`, `node_ops`, `serializers`, `themes`, `market`, `night_market`, etc.).
+- Shell templates live in `server/templates/` and are read fresh on every download. Deploy `templates/` alongside the binary.
 
-**Incus**
+**Proxmox VE**
 
-- `getIncus(node)` in `incus/index.ts` returns a cached client per node.
-- `HttpIncusClient` authenticates with the panel's TLS client certificate and pins the server's SHA-256 fingerprint. `MockIncusClient` handles `mock://` endpoints.
-- Developers create and deploy `client.crt` and `client.key` in `server/certs/incus/` (or `INCUS_CERT_DIR`, resolved relative to `server`). Certificates are read from files only, never generated or stored in the database. File replacements invalidate Incus / Caddy connection caches by fingerprint. The admin certificate API is read-only and never returns the private key.
+- `PveRegistry` (`src/pve/mod.rs`) returns a cached `HttpPveClient` or `MockPveClient` per node (`mock://` endpoints).
+- `HttpPveClient` authenticates with PVE API tokens (`PVEAPIToken=...`) and pins the server's TLS SHA-256 fingerprint using pure-Rust `rustls` + `ring`.
+- Panel client certificates for Caddy mTLS live in `server/certs/panel/` (`PANEL_CERT_DIR`).
 
 **Tasks**
 
-- Instance operations create a `Task` row and enqueue it on BullMQ (`jobs/queue.ts`, `jobs/worker.ts`).
-- Operations on the same instance are serialised with a Redis lock.
-- Interrupted tasks are recovered on restart.
-
-**Settings**
-
-- `lib/settings.ts` stores `SiteSettings` as JSON in the `Setting` table under key `site`. Reads go through a 10-second cache.
-- When a site setting is added or removed, update `DEFAULT_SETTINGS`, the shared type, `routes/admin/system.ts` and `routes/auth.ts` (public config) together.
-- Other features (payment channels, maintenance, …) keep their own setting keys.
+- Instance operations create a `Task` row and notify the Tokio worker channel (`src/jobs/mod.rs`), with a periodic DB `QUEUED` sweep for multi-process API/Worker deployments.
+- Operations on the same instance are serialized with a distributed KV/Redis lock (`inst-exec:{id}`).
+- Interrupted `RUNNING` tasks are recovered on startup.
 
 **Secrets**
 
-- `lib/crypto.ts` encrypts root passwords and gateway secrets with AES-256-GCM. The Incus client private key is managed by developers in the local certificate directory.
-- The key is derived by HKDF from `APP_SECRET` with `KEY_SALT = 'inculark'`. **Never change the salt or `APP_SECRET`**: existing ciphertext would become unreadable.
-- Masked secrets returned to the UI mean "unchanged" when they are sent back on save.
+- `src/crypto.rs` encrypts root passwords and gateway secrets with AES-256-GCM (`v1:<iv>:<tag>:<ct>`), derived via HKDF-SHA256 from `APP_SECRET` with `KEY_SALT = b"inculark"` and `KEY_INFO = b"secret-encryption"`. **Never change the salt, info, or `APP_SECRET`**: existing ciphertext would become unreadable.
 
 **Tests**
 
-- Tests live in `server/test/*.test.ts`.
-- Integration-style tests build the app with `buildApp()` against a temporary SQLite database and `memory://` Redis, then use `app.inject`.
-- Requests must send `x-requested-with: XMLHttpRequest`; it is the CSRF guard on all writes.
+- Unit tests live in `src/` and integration tests in `server/tests/integration.rs`.
+- Integration tests run against a temporary SQLite database, ephemeral `memory://` KV, and `mock://` PVE nodes using `tower::ServiceExt::oneshot`, plus a non-destructive read/decrypt compatibility check against a temporary copy of `server/data/dev.db`.
 
 ## Web architecture (`web/src`)
 

@@ -314,7 +314,7 @@ export default function AdminPanel({ inst }: { inst: AdminInstanceDTO }) {
         </div>
         {/* 性能限制：CPU 配额与优先级、进程数、磁盘 I/O */}
         <div className={cn('grid grid-cols-2 gap-x-3 gap-y-3 border-t border-line px-4 py-4 sm:grid-cols-4', isVmType(inst.type) ? 'xl:grid-cols-4' : 'xl:grid-cols-5')}>
-          <LimitFields value={form.limits} onChange={(limits) => setForm({ ...form, limits })} type={inst.type} hints={false} />
+          <LimitFields active={inst.protectionState} value={form.limits} onChange={(limits) => setForm({ ...form, limits })} type={inst.type} hints={false} />
         </div>
         <div className="flex items-center justify-end gap-2 border-t border-line bg-surface-2/50 px-4 py-2.5">
           {dirty && (
