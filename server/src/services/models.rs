@@ -147,6 +147,14 @@ pub struct NodeRow {
     pub image_ids: Option<Value>,
     pub enabled: bool,
     pub status: String,
+    pub protection_mode: String,
+    pub protection_handover: String,
+    pub protection_generation: i64,
+    pub protection_rule_version: i64,
+    pub protection_synced_version: Option<i64>,
+    pub protection_synced_at: Option<DateTime<Utc>>,
+    pub protection_reported_at: Option<DateTime<Utc>>,
+    pub protection_error: Option<String>,
     pub last_checked_at: Option<DateTime<Utc>>,
     pub last_error: Option<String>,
     pub sort_order: i32,
@@ -155,6 +163,14 @@ pub struct NodeRow {
 }
 
 impl NodeRow {
+    pub fn agent_manages_protection(&self) -> bool {
+        self.protection_mode == "agent" || self.protection_handover != "NONE"
+    }
+
+    pub fn panel_manages_cpu_net_protection(&self) -> bool {
+        self.protection_mode == "panel" && self.protection_handover == "NONE"
+    }
+
     pub fn to_conn(&self) -> crate::pve::NodeConn {
         crate::pve::NodeConn {
             id: self.id,
@@ -233,6 +249,20 @@ impl NodeRow {
             image_ids: r.opt_json("imageIds"),
             enabled: r.bool("enabled"),
             status: r.str("status"),
+            protection_mode: r
+                .opt_str("protectionMode")
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "panel".to_string()),
+            protection_handover: r
+                .opt_str("protectionHandover")
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "NONE".to_string()),
+            protection_generation: r.opt_i64("protectionGeneration").unwrap_or(1).max(1),
+            protection_rule_version: r.opt_i64("protectionRuleVersion").unwrap_or(1).max(1),
+            protection_synced_version: r.opt_i64("protectionSyncedVersion"),
+            protection_synced_at: r.opt_datetime("protectionSyncedAt"),
+            protection_reported_at: r.opt_datetime("protectionReportedAt"),
+            protection_error: r.opt_str("protectionError"),
             last_checked_at: r.opt_datetime("lastCheckedAt"),
             last_error: r.opt_str("lastError"),
             sort_order: r.i32("sortOrder"),
@@ -420,6 +450,7 @@ impl PlanRow {
 #[derive(Debug, Clone)]
 pub struct InstanceRow {
     pub protection_state: super::protection::ProtectionState,
+    pub protection_runtime: Option<Value>,
     pub id: i32,
     pub name: String,
     pub vmid: Option<i32>,
@@ -505,6 +536,7 @@ impl InstanceRow {
             name: r.str("name"),
             vmid: r.opt_i32("vmid"),
             protection_state: super::protection::ProtectionState::from_json(r.opt_json("protectionState")),
+            protection_runtime: r.opt_json("protectionRuntime"),
             hostname: r.str("hostname"),
             user_id: r.i32("userId"),
             plan_id: r.opt_i32("planId"),

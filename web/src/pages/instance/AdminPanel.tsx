@@ -21,6 +21,7 @@ import { toast } from '@/lib/toast';
 import { trafficModeOptions, overLimitOptions } from '@/lib/plans';
 import { cn } from '@/lib/cn';
 import { LimitFields, limitForm, limitPayload } from '@/components/resource-limits';
+import { InstanceProtectionCard } from '@/components/InstanceProtectionCard';
 
 type Action = 'unsuspend' | 'reset_traffic' | 'retry_create' | 'apply_limits' | 'sync';
 
@@ -322,6 +323,8 @@ export default function AdminPanel({ inst }: { inst: AdminInstanceDTO }) {
       </Card>
 
       {isVmType(inst.type) && movable && <GuestKsm key={inst.id} id={inst.id} />}
+
+      {inst.status !== 'DELETED' && <InstanceProtectionCard key={`prot-${inst.id}`} inst={inst} />}
 
       {/* 规格与计费：三行，每行最多 6 个字段 */}
       <Card className="overflow-hidden">

@@ -10,6 +10,7 @@
 - KSM 内存合并（能力 `ksm-v1`）在节点详情的「宿主机状态」中设置。默认由宿主机管理。选择开启或停止扫描后，Agent 在收到签名有效的心跳回复时将 `/sys/kernel/mm/ksm/run` 调整为 1 或 0。停止扫描会保留已合并的内存页，切回宿主机管理会停止写入并保留当前值。如果已有 ksmtuned 管理扫描策略，建议保持宿主机管理模式。页面按 `pages_sharing × 系统页大小` 估算节省的内存，不扣除 KSM 自身开销。
 - 宿主机侧实例流量（0.8.3 起，能力 `public-traffic-v1`）：每次心跳读取受管实例 eth0 / eth1 对应 `veth<vmid>i*` / `tap<vmid>i*` 的公网计数，排除内网通信，无需打开实例页面，也不依赖虚拟机内的 Guest Agent。
   面板会将节点上各 VPC 的完整网段加入排除列表。VPC 专用的 eth2 / net2 不计入日用量或月额度。当公网计数不可用时，挂载 VPC 的实例会暂停公网带宽超标判定，已有临时限速仍会按时恢复。
+- 宿主机本地资源滥用防护（能力 `resource-protection-v1`）：在独立于面板心跳的后台 goroutine 中运行，本地持久化最后一次经 HMAC 签名校验的规则与状态至 `/var/lib/paledove/protection/`（目录 `0700`、文件 `0600`），按节点批量通过 `pvesh`（及 `agent` 模式下复用的公网 nftables 计数器）采样，使用 PVE 原生 `cpulimit` 与公网网卡 `rate` 自主执行 CPU / 网络限制与到期自动恢复。面板离线期间继续正常运行，Agent 重启不丢失未到期限制并立即恢复已到期限制。详见[资源滥用防护指南](../docs/RESOURCE_PROTECTION.md)。
 - 宿主机命令执行（0.8.0 起，能力 `guest-exec`）：LXC 容器通过 `pct exec` 执行，KVM 虚拟机在 QEMU Guest Agent 离线时通过 SSH 备用通道执行；均在校验 `/etc/pve/local` 中的 `paledove-id` 后才运行。
 - 智能分流依赖修复（0.8.1 起）：安装脚本补齐 `ip`、`iptables`、`wg`；已有宿主机首次启用出口时，Agent 检查并通过系统包管理器补装缺少的依赖。WireGuard 只安装 `wireguard-tools`，不替换内核或使用 `wg-quick` 修改宿主机默认路由。失败配置每分钟重试，包安装失败后 5 分钟内不重复安装；手动补装依赖会在下一轮重试中识别。
 
@@ -107,6 +108,7 @@ agent/
     ├── hostinfo/         宿主机状态：/proc 中的 CPU、内存、负载、进程，根分区用量
     ├── pve/              本机 Proxmox VE 检测、配置解析、QEMU PID 与 pvesh 状态查询
     ├── portmap/          NAT 端口映射（nftables inet paledove_nat + IPv6 转发）
+    ├── protection/       本地资源滥用防护（独立采样、CPU/网络状态机、PVE 原生执行、本地持久化与恢复）
     ├── upgrade/          自动升级
     ├── nodetest/         节点测试（ICMP / TCP Ping）
     ├── instances/        实例资源上报

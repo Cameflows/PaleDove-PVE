@@ -10,8 +10,8 @@
 
 - **CPU 配额** 使用 PVE 的 `cpulimit`。设置 1–100 的整数百分比，写入值为分配核数 × 百分比 ÷ 100。1 核 1% 写入 0.01，2 核 25% 写入 0.5，2 核 100% 写入 2。留空写入 0，表示取消额外硬限制。KVM 的限额不能超过 128 核。配额限制总 CPU 时间，不绑定物理核。
 - **CPU 优先级** 使用 `cpuunits`。面板优先级 0 对应 1，1–10 对应 10–100，留空写入 100。它影响 CPU 竞争时的相对分配。修改配额和权重不会重写网卡和磁盘。单独改核数时，PVE 可能要求重新开机。
-- **自动防护** 由面板采样判断持续超限及恢复时间，实际限制通过 PVE 写入。CPU 防护与基础配额取更严格值，恢复时按当前套餐或实例配置重新计算。套餐修改不追溯覆盖已有实例。
-- **磁盘与带宽** KVM 磁盘按方向配置 `mbps_rd`、`mbps_wr` 或 `iops_rd`、`iops_wr`。LXC API 不支持这些字段。KVM 和 LXC 的带宽通过网卡 `rate` 设置，按上下行非零上限中的较小值换算为 MB/s，每张卡分别限速。
+- **自动防护** 支持 `resource-protection-v1` 的宿主机 Agent 在本地独立采样、判断 CPU 与公网带宽持续超限、调用 PVE 原生 `cpulimit` / 网卡 `rate` 执行临时限制并到期自动恢复（面板离线期间仍持续生效，Agent 重启不丢失状态）；旧版或未安装 Agent 的节点保持面板兼容模式，硬盘 I/O 防护继续由面板执行。CPU 触发比例按可用 CPU 配额（分配核数 × 基础配额比例）计算，临时限制与基础配额/超额限速取最严格值，恢复时按当前最新基础配置重新计算。详见[资源滥用防护指南](RESOURCE_PROTECTION.md)。
+- **磁盘与带宽** KVM 磁盘按方向配置 `mbps_rd`、`mbps_wr` 或 `iops_rd`、`iops_wr`。LXC API 不支持这些字段。KVM 和 LXC 的带宽通过网卡 `rate` 设置，按上下行非零上限中的较小值以 3 位小数换算为 MB/s（如 `100 Mbps = 12.5 MB/s`、`1 Mbps = 0.125 MB/s`），每张公网网卡分别限速（非多网卡合计上限）。
 - **内存合并** 节点状态从 PVE 的 `ksm.shared` 读取共享字节数。实例管理页可设置 KVM 的 `allow-ksm`，缺省按 PVE 默认允许合并。设置仅写入该虚拟机的 PVE 配置，需要支持该选项的 PVE 版本、宿主机开启 KSM 和完全关机后重新开机。重装或快照回滚后请复核此项。整机开关由宿主机管理，也可选用 Agent。多租户环境应评估共享内存页的隔离风险。
 
 面板令牌需要对应实例的 `VM.Audit`、`VM.Config.CPU` 等权限。参见 [qm](https://pve.proxmox.com/pve-docs/qm.1.html)、[pct](https://pve.proxmox.com/pve-docs/pct.1.html) 和 [PVE API Viewer](https://pve.proxmox.com/pve-docs/api-viewer/)。旧版 Agent 曾调整过 QEMU 进程分组，升级步骤见[迁移说明](../agent/README.md#从旧版-cpu-限制迁移)。

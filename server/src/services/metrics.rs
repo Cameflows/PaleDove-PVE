@@ -242,7 +242,7 @@ pub async fn collect_node(state: &AppState, node: &NodeRow) -> Result<(), AppErr
                         None if updated.vpc_id.is_some() || r.config.contains_key(VPC_DEVICE) => Some([None, None]),
                         None => None,
                     };
-                    if let Err(e) = super::protection::collect(state, pve.as_ref(), &updated, r, now, rates).await {
+                    if let Err(e) = super::protection::collect(state, node, pve.as_ref(), &updated, r, now, rates).await {
                         tracing::warn!(instance_id = updated.id, "resource protection: {}", e.message);
                     }
                 }
@@ -276,6 +276,7 @@ pub async fn enforce_traffic_limit(state: &AppState, inst: &InstanceRow) {
         if inst.traffic_throttled {
             return;
         }
+        let old_rate = super::spec::base_nic_rate_mbs(inst);
         let _ = state
             .db
             .execute(
@@ -283,7 +284,14 @@ pub async fn enforce_traffic_limit(state: &AppState, inst: &InstanceRow) {
                 db_params![Utc::now(), inst.id],
             )
             .await;
-        let _ = enqueue_task(state, EnqueueOptions::new(inst.id, "APPLY_LIMITS").non_exclusive()).await;
+        super::protection::bump_node_version(&state.db, inst.node_id).await;
+        let _ = enqueue_task(
+            state,
+            EnqueueOptions::new(inst.id, "APPLY_LIMITS")
+                .with_payload(json!({ "netChanged": true, "oldNetRate": old_rate }))
+                .non_exclusive(),
+        )
+        .await;
     } else {
         let key = format!("traffic-suspend:{}", inst.id);
         if !state.kv.set_nx_ex(&key, "1", 600).await.unwrap_or(false) {

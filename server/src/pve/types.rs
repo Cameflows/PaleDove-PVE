@@ -179,6 +179,8 @@ pub struct PveCpuState {
 pub struct PveInstanceState {
     pub status: String,
     pub cpu_ratio: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpus: Option<f64>,
     pub disk_read_bytes: Option<i64>,
     pub disk_write_bytes: Option<i64>,
     /// PVE host NIC counters, kept separate from the guest-wide total.

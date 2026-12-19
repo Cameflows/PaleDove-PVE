@@ -217,6 +217,7 @@ pub async fn create_vpc(
                     db_params![network, vpc.id],
                 )
                 .await?;
+            crate::services::protection::bump_node_version(&state.db, node_id).await;
             Ok(VpcRow::from_row(&updated))
         })
         .await
@@ -255,6 +256,7 @@ pub async fn delete_vpc(state: &AppState, vpc: &VpcRow, node: &NodeRow) -> Resul
                 .db
                 .execute(r#"DELETE FROM "Vpc" WHERE "id" = $1"#, db_params![vpc.id])
                 .await?;
+            crate::services::protection::bump_node_version(&state.db, node.id).await;
             Ok(())
         })
         .await
@@ -358,6 +360,7 @@ pub async fn attach_instance(
                             db_params![vpc.id, ip.clone(), Utc::now(), fresh.id],
                         )
                         .await?;
+                    crate::services::protection::bump_node_version(&state.db, node.id).await;
                     let configured = if is_vm_type(&fresh.r#type) {
                         configure_guest(pve.as_ref(), &fresh, &vpc.cidr, &ip, Some(&mac)).await
                     } else {
@@ -404,6 +407,7 @@ pub async fn detach_instance(
                     db_params![Utc::now(), inst.id],
                 )
                 .await?;
+            crate::services::protection::bump_node_version(&state.db, node.id).await;
             Ok(())
         })
         .await

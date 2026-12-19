@@ -45,6 +45,7 @@ import { NodeOpsTab } from './NodeOps';
 import { InstanceCreateForm } from '../instances/InstanceCreate';
 import { NodeImagesTab } from './NodeImages';
 import { formatUptime, HostStatusCard } from './HostStatus';
+import { NodeProtectionCard } from './NodeProtectionCard';
 import { NodeEgressTab } from './NodeEgress';
 
 const TABS = ['overview', 'instances', 'create', 'ops', 'images', 'pools', 'caddy', 'egress', 'ips', 'edit'] as const;
@@ -679,6 +680,8 @@ function OverviewTab({ node }: { node: NodeDTO }) {
         <>
           {/* Agent 上报的宿主机状态（安装 / 重装 Agent 也在这里） */}
           <HostStatusCard node={node} res={res} />
+          {/* 资源滥用防护执行状态、同步与模式切换 */}
+          <NodeProtectionCard node={node} />
           {/* 两张卡片等高 */}
           <div className="grid gap-6 xl:grid-cols-2">
             <ResourceCard node={node} />
@@ -686,6 +689,7 @@ function OverviewTab({ node }: { node: NodeDTO }) {
           </div>
         </>
       )}
+      {installed && !live && <NodeProtectionCard node={node} />}
       {installed && <TrafficCard node={node} />}
       {/* 硬件信息需要连接宿主机读取，离线或未安装时不显示 */}
       <div className={cn('grid gap-6', live ? 'lg:grid-cols-2 2xl:grid-cols-3' : 'lg:grid-cols-2')}>

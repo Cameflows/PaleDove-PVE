@@ -642,6 +642,10 @@ impl HttpPveClient {
             } else {
                 0.0
             }),
+            cpus: summary
+                .get("cpus")
+                .or_else(|| summary.get("maxcpu"))
+                .and_then(|v| v.as_f64().or_else(|| v.as_str().and_then(|s| s.parse().ok()))),
             disk_read_bytes: summary.get("diskread").and_then(Value::as_i64),
             disk_write_bytes: summary.get("diskwrite").and_then(Value::as_i64),
             nic_bytes: summary.get("nics").and_then(Value::as_object).map(|map| {

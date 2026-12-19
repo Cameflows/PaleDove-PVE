@@ -481,7 +481,7 @@ async fn apply_instance_patch(
             remark,
             user_id,
             Utc::now(),
-            resource_protection,
+            resource_protection.clone(),
             before.id
         ],
     )
@@ -497,8 +497,15 @@ async fn apply_instance_patch(
         }
     }
 
-    let cpu_changed = cpu != before.cpu || cpu_allowance != before.cpu_allowance
-        || cpu_priority != before.cpu_priority;
+    let cpu_base_changed = cpu != before.cpu || cpu_allowance != before.cpu_allowance;
+    let cpu_changed = cpu_base_changed || cpu_priority != before.cpu_priority;
+    let net_changed = bandwidth_in != before.bandwidth_in
+        || bandwidth_out != before.bandwidth_out
+        || throttle_rate != before.throttle_rate;
+    let protection_changed = resource_protection != before.resource_protection;
+    if cpu_base_changed || net_changed || protection_changed {
+        crate::services::protection::bump_node_version(&st.db, before.node_id).await;
+    }
     let other_changed = memory != before.memory
         || swap != before.swap
         || disk != before.disk
@@ -506,12 +513,19 @@ async fn apply_instance_patch(
         || disk_write != before.disk_write
         || disk_read_iops != before.disk_read_iops
         || disk_write_iops != before.disk_write_iops
-        || bandwidth_in != before.bandwidth_in
-        || bandwidth_out != before.bandwidth_out
-        || throttle_rate != before.throttle_rate;
-    let limits = (cpu_changed || other_changed).then(|| json!({
-        "cpuOnly": !other_changed, "updateCores": cpu != before.cpu,
-    }));
+        || net_changed;
+    let old_cpu_limit = crate::services::spec::cpu_limit_value(before.cpu, before.cpu_allowance);
+    let old_net_rate = crate::services::spec::base_nic_rate_mbs(before);
+    let limits = (cpu_changed || other_changed).then(|| {
+        json!({
+            "cpuOnly": !other_changed,
+            "updateCores": cpu != before.cpu,
+            "cpuChanged": cpu_base_changed,
+            "netChanged": net_changed,
+            "oldCpuLimit": old_cpu_limit,
+            "oldNetRate": old_net_rate,
+        })
+    });
     Ok((limits, hostname_in))
 }
 
@@ -1100,6 +1114,59 @@ async fn put_guest_ksm(
     Ok(Json(result))
 }
 
+async fn get_instance_protection(
+    State(st): State<AppState>,
+    AdminUser(_): AdminUser,
+    Path(id): Path<i32>,
+) -> Result<Json<Value>, AppError> {
+    let inst = find_instance_by_id(&st.db, id)
+        .await?
+        .ok_or_else(|| AppError::not_found(t("instance.notFound")))?;
+    let node = find_node_by_id(&st.db, inst.node_id)
+        .await?
+        .ok_or_else(|| AppError::not_found(t("node.notFound")))?;
+    Ok(Json(
+        crate::services::protection::get_instance_protection_detail(&st, &inst, &node).await?,
+    ))
+}
+
+#[derive(Deserialize)]
+struct ProtectionReleaseRequest {
+    kind: String,
+}
+
+async fn post_instance_protection_release(
+    State(st): State<AppState>,
+    ctx: ReqCtx,
+    AdminUser(admin): AdminUser,
+    Path(id): Path<i32>,
+    Json(body): Json<ProtectionReleaseRequest>,
+) -> Result<Json<Value>, AppError> {
+    let inst = find_instance_by_id(&st.db, id)
+        .await?
+        .ok_or_else(|| AppError::not_found(t("instance.notFound")))?;
+    let node = find_node_by_id(&st.db, inst.node_id)
+        .await?
+        .ok_or_else(|| AppError::not_found(t("node.notFound")))?;
+    let res = crate::services::protection::request_manual_release(
+        &st,
+        &inst,
+        &node,
+        body.kind.trim(),
+        admin.id,
+    )
+    .await?;
+    log_activity(
+        &st,
+        Some(&ctx.0.ip),
+        Some(admin.id),
+        "admin.instance_protection_release",
+        Some(&format!("#{id} kind={}", body.kind.trim())),
+    )
+    .await;
+    Ok(Json(res))
+}
+
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/api/admin/instances", get(list_instances).post(create_instance))
@@ -1113,5 +1180,7 @@ pub fn router() -> Router<AppState> {
         )
         .route("/api/admin/instances/{id}/actions", post(post_action))
         .route("/api/admin/instances/{id}/ksm", get(get_guest_ksm).put(put_guest_ksm))
+        .route("/api/admin/instances/{id}/protection", get(get_instance_protection))
+        .route("/api/admin/instances/{id}/protection/release", post(post_instance_protection_release))
         .merge(admin_detail_router())
 }

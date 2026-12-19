@@ -147,6 +147,64 @@ impl TestHarness {
         cookie.expect("session cookie")
     }
 
+    async fn signed_agent_req(
+        &self,
+        method: Method,
+        uri: &str,
+        node_id: i32,
+        secret: &str,
+        body: Option<Value>,
+    ) -> (StatusCode, bool, Value) {
+        let raw = body.map(|v| v.to_string()).unwrap_or_default();
+        let ts = Utc::now().timestamp_millis().to_string();
+        let nonce = paledove_server::crypto::random_token(16);
+        let payload = format!(
+            "{}\n{}\n{}\n{}\n{}",
+            method.as_str(),
+            uri,
+            ts,
+            nonce,
+            paledove_server::crypto::sha256_hex(raw.as_bytes())
+        );
+        let sig = paledove_server::crypto::hmac_sha256_hex(secret.as_bytes(), payload.as_bytes());
+        let builder = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("x-paledove-node", node_id.to_string())
+            .header("x-paledove-timestamp", ts)
+            .header("x-paledove-nonce", nonce.clone())
+            .header("x-paledove-signature", sig);
+        let req = if !raw.is_empty() {
+            builder
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(raw))
+                .unwrap()
+        } else {
+            builder.body(Body::empty()).unwrap()
+        };
+        let resp = self.app.clone().oneshot(req).await.expect("oneshot");
+        let status = resp.status();
+        let resp_sig = resp
+            .headers()
+            .get("x-paledove-signature")
+            .and_then(|h| h.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let expected = paledove_server::crypto::hmac_sha256_hex(
+            secret.as_bytes(),
+            format!(
+                "RESPONSE\n{}\n{}",
+                nonce,
+                paledove_server::crypto::sha256_hex(&bytes)
+            )
+            .as_bytes(),
+        );
+        let verified = !resp_sig.is_empty() && resp_sig == expected;
+        let val = serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null);
+        (status, verified, val)
+    }
+
     async fn drain_tasks(&mut self) {
         while let Ok(tid) = self.job_rx.try_recv() {
             assert!(process_task(&self.state, tid).await, "task {tid} lock busy");
@@ -1162,6 +1220,7 @@ fn regression_heleket_preserve_order_and_unlimited_bandwidth_throttle() {
         disk_write_iops: 0,
         resource_protection: None,
         protection_state: Default::default(),
+        protection_runtime: None,
         bandwidth_in: 0,
         bandwidth_out: 0,
         traffic: 100,
@@ -1473,7 +1532,7 @@ async fn protection_plan_to_mock_pve_and_recovery() {
         assert_eq!(cfg["cpulimit"].as_f64(), Some(expected));
         assert_eq!(cfg["cpuunits"], weight);
         for (k, v) in &expected_cfg {
-            if k != "cpuunits" && k != "cpulimit" {
+            if k != "cpuunits" && k != "cpulimit" && k != "digest" {
                 assert_eq!(cfg.get(k), Some(v), "CPU update changed {k}");
             }
         }
@@ -2120,4 +2179,381 @@ async fn theme_package_checks_and_official_starter() {
     let (_, _, original) = h.req_json(Method::GET, "/api/public/theme?short=AuroraStarter", None, None, None).await;
     assert!(original["settings"]["heroHeadline"].is_string());
     assert!(!h.state.config.theme_directory.join("escape").exists());
+}
+
+#[tokio::test]
+async fn agent_local_resource_protection_handover_isolation_and_baseline_compat() {
+    use paledove_server::services::{
+        agent::{clear_host_report, issue_agent_token},
+        metrics::collect_node,
+        models::{find_instance_by_id, find_node_by_id},
+        node_ops::{instance_drift, repair_network, sync_baseline},
+        protection::{Cap, ProtectionState},
+    };
+
+    let mut h = TestHarness::new(true).await;
+    run_seed(&h.state.db, &h.state.config).await.unwrap();
+    let admin = h.login("admin", "AdminPassword123!").await;
+    let db = &h.state.db;
+
+    let node_id = db
+        .query_one(
+            r#"SELECT "id" FROM "Node" WHERE "networkMode" IN ('NAT','NAT_IPV6') ORDER BY "id" LIMIT 1"#,
+            db_params![],
+        )
+        .await
+        .unwrap()
+        .i32("id");
+    let user_id = db
+        .query_one(r#"SELECT "id" FROM "User" WHERE "username"='demo'"#, db_params![])
+        .await
+        .unwrap()
+        .i32("id");
+    let vm_image_id = db
+        .query_one(
+            r#"SELECT "id" FROM "Image" WHERE "forVm"=true ORDER BY "id" LIMIT 1"#,
+            db_params![],
+        )
+        .await
+        .unwrap()
+        .i32("id");
+
+    // 1. 创建带 CPU、硬盘与网络防护规则的 KVM 实例
+    let rules = json!({
+        "cpu": {"enabled": true, "threshold": 90, "durationMinutes": 1, "limit": 20, "recoveryMinutes": 30},
+        "disk": {"enabled": true, "threshold": 90, "durationMinutes": 1, "limit": 5, "recoveryMinutes": 30},
+        "network": {"enabled": true, "threshold": 90, "durationMinutes": 1, "limit": 10, "recoveryMinutes": 30}
+    });
+    let (status, _, created) = h
+        .req_json(
+            Method::POST,
+            "/api/admin/instances",
+            Some(&admin),
+            None,
+            Some(json!({
+                "userId": user_id,
+                "nodeId": node_id,
+                "imageId": vm_image_id,
+                "type": "KVM_NAT",
+                "hostname": "agent-prot-vm",
+                "cpu": 4,
+                "cpuAllowance": 50,
+                "memory": 1024,
+                "disk": 20,
+                "diskRead": 50,
+                "diskWrite": 50,
+                "bandwidthIn": 100,
+                "bandwidthOut": 100,
+                "traffic": 100,
+                "trafficMode": "OUT",
+                "expiresAt": (Utc::now() + chrono::Duration::days(30)).to_rfc3339(),
+                "resourceProtection": rules
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{created}");
+    let inst_id = created["instanceId"].as_i64().unwrap() as i32;
+    h.drain_tasks().await;
+    let inst = find_instance_by_id(&h.state.db, inst_id).await.unwrap().unwrap();
+    assert_eq!(inst.status, "RUNNING", "{:?}", inst.last_error);
+
+    // 2. 签发宿主机 Agent 密钥；未签名请求必须被拒绝
+    let secret = issue_agent_token(&h.state, node_id).await.unwrap();
+    let (unauth_st, _, _) = h
+        .req_json(Method::GET, "/api/agent/nodes/protection", None, None, None)
+        .await;
+    assert_eq!(unauth_st, StatusCode::UNAUTHORIZED);
+
+    // 3. 模拟宿主机 Agent 携带 resource-protection-v1 上报心跳 -> 面板自动发起 TO_AGENT 交接（generation=2）
+    let hb_body = json!({
+        "version": 3,
+        "release": "0.0.1",
+        "cpu": 12.5,
+        "cores": 8,
+        "load": [0.5, 0.4, 0.3],
+        "uptime": 3600.0,
+        "capabilities": ["heartbeat", "signed-requests", "resource-protection-v1"]
+    });
+    let (hb_st, hb_ok, hb_resp) = h
+        .signed_agent_req(Method::POST, "/api/agent/nodes/report", node_id, &secret, Some(hb_body.clone()))
+        .await;
+    assert_eq!(hb_st, StatusCode::OK, "{hb_resp}");
+    assert!(hb_ok, "heartbeat response must be HMAC-signed");
+    assert_eq!(hb_resp["protection"]["mode"], "takeover");
+    assert_eq!(hb_resp["protection"]["generation"], 2);
+
+    // 4. 在 TO_AGENT 交接期间，面板绝不执行 CPU/网络防护，但仍独立保留硬盘防护！
+    let node_handover = find_node_by_id(&h.state.db, node_id).await.unwrap().unwrap();
+    assert_eq!(node_handover.protection_handover, "TO_AGENT");
+    assert!(!node_handover.panel_manages_cpu_net_protection());
+
+    // 5. Agent 拉取经过签名的完整规则
+    let (r_st, r_ok, rules_resp) = h
+        .signed_agent_req(Method::GET, "/api/agent/nodes/protection", node_id, &secret, None)
+        .await;
+    assert_eq!(r_st, StatusCode::OK, "{rules_resp}");
+    assert!(r_ok, "rules response must be HMAC-signed");
+    assert_eq!(rules_resp["mode"], "takeover");
+    assert_eq!(rules_resp["generation"], 2);
+    let rule_ver = rules_resp["version"].as_i64().unwrap();
+    let inst_rule = rules_resp["instances"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["instanceId"] == inst_id)
+        .expect("instance rule present");
+    assert_eq!(inst_rule["cores"], 4);
+    assert_eq!(inst_rule["cpuAllowance"], 50);
+    assert_eq!(inst_rule["publicNics"], json!(["net0"]));
+
+    // 先写入一个由面板管理的硬盘临时限速，验证 Agent 上报绝不覆盖 disk 状态！
+    let disk_cap = ProtectionState {
+        cpu: None,
+        disk: Some(Cap { limit: 5, until: Utc::now().timestamp_millis() + 600_000 }),
+        network: None,
+    };
+    h.state
+        .db
+        .execute(
+            r#"UPDATE "Instance" SET "protectionState" = $1 WHERE "id" = $2"#,
+            db_params![json!(disk_cap), inst_id],
+        )
+        .await
+        .unwrap();
+
+    // 6. Agent 完成本地 PVE 限速并确认 TAKEOVER（CPU=20% => 0.8 核，Network=10 Mbps => 1.25 MB/s）
+    let pve = h.state.pve.get(&node_handover.to_conn()).await;
+    let rf = inst.pve_ref();
+    let cur_cfg = pve.get_instance(&rf).await.unwrap().config;
+    let capped_net0 = paledove_server::services::spec::replace_nic_rate(
+        cur_cfg["net0"].as_str().unwrap(),
+        Some(1.25),
+    );
+    pve.update_config(
+        &rf,
+        [("cpulimit".into(), json!(0.8)), ("net0".into(), json!(capped_net0.clone()))].into(),
+        &[],
+    )
+    .await
+    .unwrap();
+
+    let until_ms = Utc::now().timestamp_millis() + 1_800_000;
+    let report1 = json!({
+        "generation": 2,
+        "ruleVersion": rule_ver,
+        "seq": 10,
+        "reportedAt": Utc::now().timestamp_millis(),
+        "handoverAck": {"action": "TAKEOVER", "generation": 2, "ruleVersion": rule_ver},
+        "instances": [{
+            "instanceId": inst_id,
+            "vmid": inst.vmid,
+            "name": inst.name,
+            "ruleVersion": rule_ver,
+            "seq": 10,
+            "sampledAt": Utc::now().timestamp_millis(),
+            "cpu": {"status": "LIMITED", "usagePercent": 93.5, "appliedLimit": 20, "normalLimit": 50, "triggeredAt": Utc::now().timestamp_millis(), "until": until_ms, "reason": "sustained CPU"},
+            "network": {"status": "LIMITED", "usagePercent": 96.0, "currentMbps": 96.0, "appliedLimit": 10, "normalLimit": 100, "triggeredAt": Utc::now().timestamp_millis(), "until": until_ms, "reason": "sustained net"}
+        }],
+        "events": [{
+            "eventKey": "evt-cpu-1",
+            "instanceId": inst_id,
+            "vmid": inst.vmid,
+            "name": inst.name,
+            "kind": "cpu",
+            "action": "TRIGGERED",
+            "limitValue": 20,
+            "usagePercent": 93.5,
+            "reason": "sustained CPU",
+            "occurredAt": Utc::now().timestamp_millis()
+        }]
+    });
+    let (st1, ok1, resp1) = h
+        .signed_agent_req(Method::POST, "/api/agent/nodes/protection-state", node_id, &secret, Some(report1))
+        .await;
+    assert_eq!(st1, StatusCode::OK, "{resp1}");
+    assert!(ok1);
+    assert_eq!(resp1["handoverCompleted"], "agent");
+
+    let node_agent = find_node_by_id(&h.state.db, node_id).await.unwrap().unwrap();
+    assert_eq!(node_agent.protection_mode, "agent");
+    assert_eq!(node_agent.protection_handover, "NONE");
+
+    let inst_after = find_instance_by_id(&h.state.db, inst_id).await.unwrap().unwrap();
+    assert_eq!(inst_after.protection_state.cpu.as_ref().unwrap().limit, 20);
+    assert_eq!(inst_after.protection_state.network.as_ref().unwrap().limit, 10);
+    // Rust 管理的 disk 防护状态必须原样保留！
+    assert_eq!(inst_after.protection_state.disk.as_ref().unwrap().limit, 5);
+
+    // 7. 乱序/重复旧 seq 状态上报不得覆盖更新状态
+    let stale_seq_report = json!({
+        "generation": 2,
+        "ruleVersion": rule_ver,
+        "seq": 5,
+        "instances": [{
+            "instanceId": inst_id,
+            "vmid": inst.vmid,
+            "name": inst.name,
+            "ruleVersion": rule_ver,
+            "seq": 5,
+            "cpu": {"status": "NORMAL"}
+        }]
+    });
+    let (st_old, _, resp_old) = h
+        .signed_agent_req(Method::POST, "/api/agent/nodes/protection-state", node_id, &secret, Some(stale_seq_report))
+        .await;
+    assert_eq!(st_old, StatusCode::OK, "{resp_old}");
+    assert_eq!(resp_old["ignoredInstances"], 1);
+    let inst_still = find_instance_by_id(&h.state.db, inst_id).await.unwrap().unwrap();
+    assert_eq!(inst_still.protection_state.cpu.as_ref().unwrap().limit, 20);
+
+    // 8. 管理员仅修改内存（不涉及 CPU/网络）-> APPLY_LIMITS 不得覆盖 Agent 的 cpulimit=0.8 与 net0 rate=1.25！
+    let (p_st, _, p_body) = h
+        .req_json(
+            Method::PATCH,
+            &format!("/api/admin/instances/{inst_id}"),
+            Some(&admin),
+            None,
+            Some(json!({"memory": 2048})),
+        )
+        .await;
+    assert_eq!(p_st, StatusCode::OK, "{p_body}");
+    h.drain_tasks().await;
+    let cfg_mem = pve.get_instance(&rf).await.unwrap().config;
+    assert_eq!(cfg_mem["memory"], 2048);
+    assert_eq!(cfg_mem["cpulimit"].as_f64(), Some(0.8), "memory edit must not lift Agent CPU cap");
+    assert!(cfg_mem["net0"].as_str().unwrap().contains("rate=1.25"), "memory edit must not lift Agent network cap");
+
+    // 9. 基线漂移检查、基线同步与网络修复均不得将 Agent 临时限速误判为漂移或解除限速
+    let inst_fresh = find_instance_by_id(&h.state.db, inst_id).await.unwrap().unwrap();
+    let full_remote = pve.list_instances().await.unwrap().into_iter().find(|g| g.vmid == inst_fresh.vmid.unwrap()).unwrap();
+    let drifts = instance_drift(&inst_fresh, &node_agent, None, &full_remote);
+    assert!(
+        !drifts.iter().any(|d| d.key == "cpulimit" || d.key == "net0"),
+        "Agent temporary limits must not be flagged as drift: {drifts:?}"
+    );
+    sync_baseline(&h.state, &inst_fresh, &node_agent, None, pve.as_ref()).await.unwrap();
+    repair_network(&h.state, &inst_fresh, &node_agent, None, pve.as_ref(), false).await.unwrap();
+    let cfg_ops = pve.get_instance(&rf).await.unwrap().config;
+    assert_eq!(cfg_ops["cpulimit"].as_f64(), Some(0.8), "sync_baseline must preserve Agent cpulimit");
+    assert!(cfg_ops["net0"].as_str().unwrap().contains("rate=1.25"), "repair_network must preserve Agent rate");
+
+    // 10. Agent 离线期间：面板绝不自动切回 panel 模式，普通切回返回 409，实例详情标注 stale=true
+    clear_host_report(&h.state.kv, node_id).await;
+    collect_node(&h.state, &node_agent).await.unwrap();
+    let node_offline = find_node_by_id(&h.state.db, node_id).await.unwrap().unwrap();
+    assert_eq!(node_offline.protection_mode, "agent");
+    let (sw_off_st, _, _) = h
+        .req_json(
+            Method::PUT,
+            &format!("/api/admin/nodes/{node_id}/protection/mode"),
+            Some(&admin),
+            None,
+            Some(json!({"mode": "panel", "force": false})),
+        )
+        .await;
+    assert_eq!(sw_off_st, StatusCode::CONFLICT, "offline agent must block non-forced mode switch");
+    let (det_st, _, det_body) = h
+        .req_json(Method::GET, &format!("/api/admin/instances/{inst_id}/protection"), Some(&admin), None, None)
+        .await;
+    assert_eq!(det_st, StatusCode::OK, "{det_body}");
+    assert_eq!(det_body["stale"], true);
+    assert_eq!(det_body["agentOnline"], false);
+
+    // 11. Agent 恢复在线 -> 管理员手动解除 CPU 临时限制：必须走签名指令并等待 Agent 确认！
+    let _ = h.signed_agent_req(Method::POST, "/api/agent/nodes/report", node_id, &secret, Some(hb_body.clone())).await;
+    let (rel_st, _, rel_body) = h
+        .req_json(
+            Method::POST,
+            &format!("/api/admin/instances/{inst_id}/protection/release"),
+            Some(&admin),
+            None,
+            Some(json!({"kind": "cpu"})),
+        )
+        .await;
+    assert_eq!(rel_st, StatusCode::OK, "{rel_body}");
+    assert_eq!(rel_body["status"], "PENDING");
+    assert_eq!(rel_body["via"], "agent");
+    let cmd_id = rel_body["commandId"].as_str().unwrap().to_string();
+    // 未收到 Agent 确认前，数据库中的 cpu cap 不得被假装解除！
+    assert!(find_instance_by_id(&h.state.db, inst_id).await.unwrap().unwrap().protection_state.cpu.is_some());
+
+    let (_, _, rules_cmd) = h
+        .signed_agent_req(Method::GET, "/api/agent/nodes/protection", node_id, &secret, None)
+        .await;
+    assert!(rules_cmd["commands"].as_array().unwrap().iter().any(|c| c["id"] == cmd_id));
+
+    let cmd_ack = json!({
+        "generation": 2,
+        "ruleVersion": rules_cmd["version"],
+        "seq": 11,
+        "commandResults": [{"id": cmd_id, "instanceId": inst_id, "status": "SUCCEEDED"}],
+        "instances": [{
+            "instanceId": inst_id,
+            "vmid": inst.vmid,
+            "name": inst.name,
+            "ruleVersion": rules_cmd["version"],
+            "seq": 11,
+            "cpu": {"status": "NORMAL", "normalLimit": 50}
+        }]
+    });
+    let (ack_st, _, ack_resp) = h
+        .signed_agent_req(Method::POST, "/api/agent/nodes/protection-state", node_id, &secret, Some(cmd_ack))
+        .await;
+    assert_eq!(ack_st, StatusCode::OK, "{ack_resp}");
+    assert_eq!(ack_resp["completedCommands"], 1);
+    assert!(find_instance_by_id(&h.state.db, inst_id).await.unwrap().unwrap().protection_state.cpu.is_none());
+
+    // 12. 优雅释放执行权回面板兼容模式（TO_PANEL -> Agent RELEASE ack -> panel）
+    let (sw_st, _, sw_body) = h
+        .req_json(
+            Method::PUT,
+            &format!("/api/admin/nodes/{node_id}/protection/mode"),
+            Some(&admin),
+            None,
+            Some(json!({"mode": "panel", "force": false})),
+        )
+        .await;
+    assert_eq!(sw_st, StatusCode::OK, "{sw_body}");
+    assert_eq!(sw_body["handover"], "TO_PANEL");
+    assert_eq!(sw_body["generation"], 3);
+
+    // 旧代次（generation=2）上报必须被拒绝（stale=true）
+    let (_, _, stale_gen) = h
+        .signed_agent_req(
+            Method::POST,
+            "/api/agent/nodes/protection-state",
+            node_id,
+            &secret,
+            Some(json!({"generation": 2, "seq": 99, "instances": []})),
+        )
+        .await;
+    assert_eq!(stale_gen["stale"], true);
+    assert_eq!(stale_gen["accepted"], false);
+
+    // Agent 确认 RELEASE (generation=3)
+    let (_, _, rel_ack) = h
+        .signed_agent_req(
+            Method::POST,
+            "/api/agent/nodes/protection-state",
+            node_id,
+            &secret,
+            Some(json!({
+                "generation": 3,
+                "seq": 12,
+                "handoverAck": {"action": "RELEASE", "generation": 3, "ruleVersion": 1}
+            })),
+        )
+        .await;
+    assert_eq!(rel_ack["handoverCompleted"], "panel");
+    let final_node = find_node_by_id(&h.state.db, node_id).await.unwrap().unwrap();
+    assert_eq!(final_node.protection_mode, "panel");
+    assert_eq!(final_node.protection_handover, "NONE");
+    assert_eq!(final_node.protection_generation, 3);
+
+    // 切回 panel 后再次收到带 resource-protection-v1 的心跳，不得违背管理员意愿自动重新接管！
+    let (_, _, hb_after) = h
+        .signed_agent_req(Method::POST, "/api/agent/nodes/report", node_id, &secret, Some(hb_body))
+        .await;
+    assert_eq!(hb_after["protection"]["mode"], "panel");
+    assert_eq!(hb_after["protection"]["generation"], 3);
 }

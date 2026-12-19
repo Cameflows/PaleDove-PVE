@@ -5,6 +5,7 @@ package panel
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"io"
 	"net/http"
 	"time"
@@ -15,6 +16,9 @@ import (
 
 // Timeout 为请求面板的超时时间
 const Timeout = 8 * time.Second
+
+// MaxResponseBytes 为单次面板响应允许读取的最大体积（4 MiB），超出视为不完整/异常响应
+const MaxResponseBytes = 4 << 20
 
 // Response 为面板的回复：Verified 表示回复签名有效（旧配置的 Bearer 请求没有签名）
 type Response struct {
@@ -77,9 +81,12 @@ func (c *Client) Request(ctx context.Context, method, path string, body []byte) 
 		return nil, err
 	}
 	defer res.Body.Close()
-	data, err := io.ReadAll(io.LimitReader(res.Body, 1<<20))
+	data, err := io.ReadAll(io.LimitReader(res.Body, MaxResponseBytes+1))
 	if err != nil {
 		return nil, err
+	}
+	if len(data) > MaxResponseBytes {
+		return nil, fmt.Errorf("panel response exceeds max size (%d bytes)", MaxResponseBytes)
 	}
 	out := &Response{Status: res.StatusCode, Body: data}
 	if c.cfg.Signed() {

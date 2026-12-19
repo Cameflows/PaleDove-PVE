@@ -787,6 +787,8 @@ pub async fn migrate_instance(
                 bump_portmap_version(&state.kv, source.id).await;
                 bump_portmap_version(&state.kv, target.id).await;
             }
+            crate::services::protection::bump_node_version(&state.db, source.id).await;
+            crate::services::protection::bump_node_version(&state.db, target.id).await;
             if was_running {
                 source_pve.set_state(&source_ref, "start", false, 30).await?;
             }
@@ -866,6 +868,9 @@ pub async fn migrate_instance(
         bump_portmap_version(&state.kv, source.id).await;
         bump_portmap_version(&state.kv, target.id).await;
     }
+    crate::services::protection::cancel_instance_commands(&state.db, m.inst.id).await;
+    crate::services::protection::bump_node_version(&state.db, source.id).await;
+    crate::services::protection::bump_node_version(&state.db, target.id).await;
     if let Ok(fresh) = load_migrating_instance(state, m.inst.id).await {
         let _ = notify_owner(state, &fresh).await;
     }

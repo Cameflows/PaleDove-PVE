@@ -76,7 +76,7 @@ PaleDove 面向 IDC 与云服务运营者，服务端基于 **Rust（Axum 0.8 + 
 - **IPv4 / IPv6**：NAT 端口转发、独立 IPv4 地址池，以及独立 IPv6 地址 / 路由网段分配；支持按实例分配独占 IPv6 前缀。
 - **网站与内网**：通过 Caddy 绑定域名、反向代理与自动 HTTPS；支持快照、VPC 私有网络和实例转移。
 - **资源与流量**：实时资源数据、历史监控曲线与每日流量；支持入站、出站、双向合计、双向取大四种流量计费方式，以及超额限速 / 停机和周期恢复。新建节点默认使用 PVE 逐网卡计费，VPC 专用网卡免费。需要按远端地址排除私网通信时可选 Agent 计费。
-- **PVE 资源控制** 使用原生 `cpulimit` 和 `cpuunits` 管理 KVM 与 LXC，支持动态限额和自动恢复。节点通过 PVE 获取 CPU 与 KSM 共享量，支持单台虚拟机的 `allow-ksm` 设置。升级前请阅读[旧 Agent 迁移说明](agent/README.md#从旧版-cpu-限制迁移)。
+- **PVE 资源控制与宿主机本地防护**：使用原生 `cpulimit`、`cpuunits` 与网卡 `rate` 管理 KVM 与 LXC；支持 `resource-protection-v1` 的宿主机 Agent 在本地独立采样、触发 CPU / 网络滥用防护并自动恢复（面板离线期间仍持续生效），旧节点保持面板兼容模式，硬盘 I/O 防护继续由面板管理。详见[资源滥用防护指南](docs/RESOURCE_PROTECTION.md)与[旧 Agent 迁移说明](agent/README.md#从旧版-cpu-限制迁移)。
 - **镜像筛选**：按宿主机架构和节点镜像设置筛选可用系统，持久保存已识别架构；节点离线时保留已知配置，离线状态与库存状态分别展示。
 
 ### 计费与运营
@@ -437,6 +437,7 @@ PVE 计费统计 net0 和 net1 上的全部流量。VPC 专用的 net2 免费。
 | [宿主机安装脚本](server/templates/README.md) | 存储池、防火墙、卸载、快捷命令与刷新逻辑 |
 | [Incus 证书](server/certs/incus/README.md) | 证书创建、目录、读取权限与轮换 |
 | [实例访问与网络](docs/INSTANCE_ACCESS.md) | 串口 / VNC、IPv6、宿主机流量与 SSH 备用执行 |
+| [资源滥用防护](docs/RESOURCE_PROTECTION.md) | 宿主机 Agent 本地 CPU / 网络防护架构、计算公式、离线恢复、执行权交接与排障 |
 | [主题开发指南](docs/THEME_DEV.md) | 主题包结构、`paledove-theme.json`、动态配置、模板替换与示例脚手架 |
 | [项目结构](docs/PROJECT_STRUCTURE.md) | 目录职责、共享代码、生成文件与运行数据 |
 

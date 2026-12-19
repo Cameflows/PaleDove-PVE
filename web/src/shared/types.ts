@@ -289,6 +289,10 @@ export interface TicketDetailDTO extends TicketDTO {
 // ───────── 套餐 / 镜像 ─────────
 
 export type ProtectionKind = 'cpu' | 'disk' | 'network';
+export type ProtectionExecutionMode = 'agent' | 'panel';
+export type ProtectionHandoverState = 'NONE' | 'TO_AGENT' | 'TO_PANEL';
+export type ProtectionResourceStatus = 'NORMAL' | 'OBSERVING' | 'LIMITED' | 'RESTORING' | 'ERROR' | 'WAITING_SYNC';
+
 export interface ProtectionRule {
   enabled: boolean;
   threshold: number;
@@ -298,6 +302,121 @@ export interface ProtectionRule {
 }
 export type ResourceProtection = Record<ProtectionKind, ProtectionRule | null>;
 export type ProtectionState = Record<ProtectionKind, { limit: number; until: number } | null>;
+
+export interface ProtectionResourceRuntimeDTO {
+  status: ProtectionResourceStatus;
+  source: 'agent' | 'panel';
+  usagePercent?: number | null;
+  currentMbps?: number | null;
+  observingSince?: number | null;
+  triggeredAt?: number | null;
+  until?: number | null;
+  appliedLimit?: number | null;
+  normalLimit?: number | null;
+  reason?: string | null;
+  lastError?: string | null;
+  sampledAt?: number | null;
+}
+
+export interface ProtectionRuntimeDTO {
+  generation?: number;
+  seq?: number;
+  ruleVersion?: number;
+  reportedAt?: number | null;
+  cpu?: ProtectionResourceRuntimeDTO | null;
+  network?: ProtectionResourceRuntimeDTO | null;
+  disk?: ProtectionResourceRuntimeDTO | null;
+}
+
+export interface ProtectionEventDTO {
+  id: number;
+  nodeId: number;
+  instanceId: number | null;
+  instanceName: string | null;
+  vmid: number | null;
+  kind: 'cpu' | 'network' | 'disk' | 'handover';
+  action: 'TRIGGERED' | 'RECOVERED' | 'RELEASED' | 'ERROR' | 'HANDOVER';
+  source: 'agent' | 'panel';
+  limitValue: number | null;
+  usagePercent: number | null;
+  reason: string | null;
+  error: string | null;
+  createdAt: DateString;
+}
+
+export interface NodeProtectionOverviewDTO {
+  nodeId: number;
+  mode: ProtectionExecutionMode;
+  handover: ProtectionHandoverState;
+  wireMode: 'agent' | 'panel' | 'takeover' | 'release';
+  generation: number;
+  ruleVersion: number;
+  syncedVersion: number | null;
+  syncedAt: DateString | null;
+  reportedAt: DateString | null;
+  lastError: string | null;
+  agentOnline: boolean;
+  agentSupported: boolean;
+  agentSigned: boolean;
+  agentVersion: string | null;
+  agentLastSeenAt: DateString | null;
+  stale: boolean;
+  interval: number;
+  counts: {
+    protected: number;
+    cpuLimited: number;
+    networkLimited: number;
+    diskLimited: number;
+    observing: number;
+    errors: number;
+    pendingCommands: number;
+  };
+  events: ProtectionEventDTO[];
+}
+
+export interface InstanceProtectionResourceDTO {
+  enabled: boolean;
+  rule: ProtectionRule | null;
+  status: ProtectionResourceStatus;
+  source: 'agent' | 'panel';
+  usagePercent: number | null;
+  currentMbps: number | null;
+  observingSince: number | null;
+  triggeredAt: number | null;
+  until: number | null;
+  appliedLimit: number | null;
+  normalLimit: number | null;
+  reason: string | null;
+  lastError: string | null;
+  sampledAt: number | null;
+  pendingRelease: boolean;
+}
+
+export interface InstanceProtectionDetailDTO {
+  instanceId: number;
+  nodeId: number;
+  mode: ProtectionExecutionMode;
+  handover: ProtectionHandoverState;
+  agentOnline: boolean;
+  stale: boolean;
+  waitingSync: boolean;
+  ruleVersion: number;
+  syncedVersion: number | null;
+  syncedAt: DateString | null;
+  reportedAt: DateString | null;
+  cpu: InstanceProtectionResourceDTO;
+  network: InstanceProtectionResourceDTO;
+  disk: InstanceProtectionResourceDTO;
+  pendingCommands: {
+    id: string;
+    kind: string;
+    action: string;
+    status: string;
+    error: string | null;
+    createdAt: DateString;
+  }[];
+  events: ProtectionEventDTO[];
+}
 
 export interface PlanDTO {
   id: number;
@@ -463,6 +582,7 @@ export interface InstanceDTO {
   diskReadIops: number;
   diskWriteIops: number;
   resourceProtection: ResourceProtection | null;
+  protectionRuntime?: ProtectionRuntimeDTO | null;
   bandwidthIn: number;
   bandwidthOut: number;
   traffic: number;
@@ -946,6 +1066,14 @@ export interface NodeDTO {
   imageIds: number[] | null;
   enabled: boolean;
   status: NodeStatus;
+  protectionMode?: ProtectionExecutionMode;
+  protectionHandover?: ProtectionHandoverState;
+  protectionGeneration?: number;
+  protectionRuleVersion?: number;
+  protectionSyncedVersion?: number | null;
+  protectionSyncedAt?: DateString | null;
+  protectionReportedAt?: DateString | null;
+  protectionError?: string | null;
   lastCheckedAt: DateString | null;
   lastError: string | null;
   sortOrder: number;

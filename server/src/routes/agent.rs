@@ -720,9 +720,57 @@ async fn post_node_report(
                 reply.insert("ipv4Checks".into(), json!(checks));
             }
         }
+        if has_cap(crate::services::protection::CAPABILITY) {
+            let prot_node =
+                crate::services::protection::maybe_auto_initiate_takeover(&st, &auth.node).await;
+            reply.insert(
+                "protection".into(),
+                crate::services::protection::heartbeat_hint(&prot_node),
+            );
+        }
     }
 
     Ok(signed_json(&auth, Value::Object(reply)))
+}
+
+async fn get_protection(
+    State(st): State<AppState>,
+    ctx: ReqCtx,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    raw_body: Bytes,
+) -> Result<Response, AppError> {
+    check_rate_limit(&st, "agent-report", &ctx.0.ip, 30, 60).await?;
+    let auth = authenticate(&st, &headers, &method, &uri, &raw_body).await?;
+    if auth.secret.is_none() {
+        return Err(AppError::unauthorized(t("err.unauthorized")));
+    }
+    let rules = crate::services::protection::build_agent_rules(&st, &auth.node).await?;
+    Ok(signed_json(&auth, rules))
+}
+
+async fn post_protection_state(
+    State(st): State<AppState>,
+    ctx: ReqCtx,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    raw_body: Bytes,
+) -> Result<Response, AppError> {
+    check_rate_limit(&st, "agent-report", &ctx.0.ip, 60, 60).await?;
+    if raw_body.len() > crate::services::protection::MAX_REPORT_BODY_BYTES {
+        return Err(AppError::bad_request(t("protection.reportTooLarge")));
+    }
+    let auth = authenticate(&st, &headers, &method, &uri, &raw_body).await?;
+    if auth.secret.is_none() {
+        return Err(AppError::unauthorized(t("err.unauthorized")));
+    }
+    let report: crate::services::protection::AgentProtectionStateReport =
+        serde_json::from_slice(&raw_body)
+            .map_err(|_| AppError::bad_request(t("err.badRequest")))?;
+    let result = crate::services::protection::ingest_agent_state(&st, &auth.node, report).await?;
+    Ok(signed_json(&auth, result))
 }
 
 #[derive(Deserialize)]
@@ -1102,6 +1150,8 @@ pub fn router() -> Router<AppState> {
         .route("/api/agent/nodes/egress-status", post(post_egress_status))
         .route("/api/agent/nodes/portmaps", get(get_portmaps))
         .route("/api/agent/nodes/portmaps-status", post(post_portmaps_status))
+        .route("/api/agent/nodes/protection", get(get_protection))
+        .route("/api/agent/nodes/protection-state", post(post_protection_state))
         .route("/api/agent/nodes/instance-states", post(post_instance_states))
         .route("/api/agent/caddy/{token}/install.sh", get(get_caddy_install_script))
         .route("/api/agent/caddy/register", post(post_caddy_register))

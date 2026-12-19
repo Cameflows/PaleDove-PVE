@@ -546,6 +546,14 @@ impl Db {
         self.ensure_sqlite_column("Node", "pveNode", "TEXT NOT NULL DEFAULT 'pve'").await?;
         self.ensure_sqlite_column("Node", "ksmMode", "TEXT NOT NULL DEFAULT 'host'").await?;
         self.ensure_sqlite_column("Node", "trafficSource", "TEXT NOT NULL DEFAULT 'agent'").await?;
+        self.ensure_sqlite_column("Node", "protectionMode", "TEXT NOT NULL DEFAULT 'panel'").await?;
+        self.ensure_sqlite_column("Node", "protectionHandover", "TEXT NOT NULL DEFAULT 'NONE'").await?;
+        self.ensure_sqlite_column("Node", "protectionGeneration", "BIGINT NOT NULL DEFAULT 1").await?;
+        self.ensure_sqlite_column("Node", "protectionRuleVersion", "BIGINT NOT NULL DEFAULT 1").await?;
+        self.ensure_sqlite_column("Node", "protectionSyncedVersion", "BIGINT").await?;
+        self.ensure_sqlite_column("Node", "protectionSyncedAt", "DATETIME").await?;
+        self.ensure_sqlite_column("Node", "protectionReportedAt", "DATETIME").await?;
+        self.ensure_sqlite_column("Node", "protectionError", "TEXT").await?;
         self.ensure_sqlite_column("Node", "pveTokenId", "TEXT NOT NULL DEFAULT ''").await?;
         self.ensure_sqlite_column("Node", "pveTokenSecretEnc", "TEXT").await?;
         self.ensure_sqlite_column("Node", "templateStorage", "TEXT NOT NULL DEFAULT 'local'").await?;
@@ -556,6 +564,7 @@ impl Db {
         self.ensure_sqlite_column("Plan", "resourceProtection", "TEXT").await?;
         self.ensure_sqlite_column("Instance", "resourceProtection", "TEXT").await?;
         self.ensure_sqlite_column("Instance", "protectionState", "TEXT").await?;
+        self.ensure_sqlite_column("Instance", "protectionRuntime", "TEXT").await?;
         self.ensure_sqlite_column("Volume", "slot", "TEXT").await?;
         let _ = sqlx::query(r#"CREATE UNIQUE INDEX IF NOT EXISTS "Instance_nodeId_vmid_key" ON "Instance"("nodeId", "vmid")"#)
             .execute(pool)

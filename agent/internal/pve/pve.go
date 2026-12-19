@@ -3,9 +3,12 @@
 package pve
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -35,6 +38,8 @@ type GuestEntry struct {
 type Client struct {
 	EtcPveLocal string
 	Run         func(ctx context.Context, name string, args ...string) ([]byte, error)
+	// RunSeparate 执行命令并分别返回 stdout / stderr（用于解析 pvesh JSON 输出，避免 stderr 告警污染 JSON）
+	RunSeparate func(ctx context.Context, name string, args ...string) (stdout []byte, stderr string, err error)
 
 	versionMu    sync.Mutex
 	version      string
@@ -45,31 +50,92 @@ func New() *Client {
 	return &Client{
 		EtcPveLocal: "/etc/pve/local",
 		Run:         runCmd,
+		RunSeparate: runCmdSeparate,
 	}
 }
 
-func runCmd(ctx context.Context, name string, args ...string) ([]byte, error) {
+func lookupBin(name string) (string, error) {
 	path, err := exec.LookPath(name)
 	if err != nil {
 		for _, dir := range []string{"/usr/sbin", "/usr/bin", "/sbin", "/bin"} {
 			if p, e := exec.LookPath(filepath.Join(dir, name)); e == nil {
-				path, err = p, nil
-				break
+				return p, nil
 			}
 		}
 	}
+	return path, err
+}
+
+func runCmd(ctx context.Context, name string, args ...string) ([]byte, error) {
+	path, err := lookupBin(name)
 	if err != nil {
 		return nil, err
 	}
 	return exec.CommandContext(ctx, path, args...).CombinedOutput()
 }
 
+func runCmdSeparate(ctx context.Context, name string, args ...string) ([]byte, string, error) {
+	path, err := lookupBin(name)
+	if err != nil {
+		return nil, "", err
+	}
+	cmd := exec.CommandContext(ctx, path, args...)
+	var outBuf, errBuf bytes.Buffer
+	cmd.Stdout = &outBuf
+	cmd.Stderr = &errBuf
+	err = cmd.Run()
+	return outBuf.Bytes(), strings.TrimSpace(errBuf.String()), err
+}
+
+// RunJSON 执行命令并返回 stdout（若测试仅替换了 Run 而未替换 RunSeparate，则自动回退到 Run）。
+func (c *Client) RunJSON(ctx context.Context, name string, args ...string) ([]byte, string, error) {
+	if c.RunSeparate != nil {
+		return c.RunSeparate(ctx, name, args...)
+	}
+	if c.Run != nil {
+		out, err := c.Run(ctx, name, args...)
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) && len(exitErr.Stderr) > 0 {
+			return out, strings.TrimSpace(string(exitErr.Stderr)), err
+		}
+		return out, strings.TrimSpace(string(out)), err
+	}
+	return runCmdSeparate(ctx, name, args...)
+}
+
 var (
 	pveVersionRe = regexp.MustCompile(`pve-manager/([^\s/]+)`)
 	panelIDRe    = regexp.MustCompile(`(?im)^\s*paledove-id:\s*(\d+)\s*$`)
+	panelNameRe  = regexp.MustCompile(`(?im)^\s*paledove-name:\s*([^\s]+)\s*$`)
+	safeNodeRe   = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$`)
 	ipv4ParamRe  = regexp.MustCompile(`(?:^|,)ip=(\d+\.\d+\.\d+\.\d+(?:/\d+)?)`)
 	ipv6ParamRe  = regexp.MustCompile(`(?:^|,)ip6=([0-9a-fA-F:]+(?:/\d+)?)`)
 )
+
+// ValidNodeName 校验 PVE 节点名称，禁止路径穿越或非法字符。
+func ValidNodeName(node string) bool {
+	return safeNodeRe.MatchString(node)
+}
+
+// ParseMetadata 从 PVE description（支持原始换行与 URL 编码格式）中提取 paledove-id 与 paledove-name。
+func ParseMetadata(description string) (id int, name string) {
+	if description == "" {
+		return 0, ""
+	}
+	text := description
+	if decoded, err := url.PathUnescape(description); err == nil && decoded != "" {
+		text = decoded
+	}
+	if m := panelIDRe.FindStringSubmatch(text); len(m) == 2 {
+		if v, err := strconv.Atoi(m[1]); err == nil && v > 0 {
+			id = v
+		}
+	}
+	if m := panelNameRe.FindStringSubmatch(text); len(m) == 2 {
+		name = strings.TrimSpace(m[1])
+	}
+	return id, name
+}
 
 // LocalNode 返回本机 PVE 节点名（优先读取 /etc/pve/local 软链接目标，回退到主机名）。
 func (c *Client) LocalNode() string {

@@ -102,8 +102,17 @@ pub fn image_source(image: &ImageRow) -> PveImageSource {
     }
 }
 
-/// PVE 网卡限速（MB/s）：由带宽 Mbps 换算，超额限速时取 throttleRate 与原带宽较小值
-pub fn nic_rate_mbs(inst: &InstanceRow) -> Option<f64> {
+/// 按 Mbps 换算为 PVE 网卡 rate 参数（MB/s，保留 3 位小数，例如 1 Mbps = 0.125 MB/s）
+pub fn nic_rate_from_mbps(mbps: i32) -> Option<f64> {
+    if mbps <= 0 {
+        return None;
+    }
+    let val = ((f64::from(mbps) / 8.0) * 1000.0).round() / 1000.0;
+    Some(val.max(0.001))
+}
+
+/// 有效基础带宽（Mbps，含流量超额限速，不含临时滥用防护限速）
+pub fn base_bandwidth_mbps(inst: &InstanceRow) -> i32 {
     let eff_out = if inst.traffic_throttled {
         if inst.bandwidth_out > 0 {
             inst.throttle_rate.min(inst.bandwidth_out)
@@ -122,33 +131,161 @@ pub fn nic_rate_mbs(inst: &InstanceRow) -> Option<f64> {
     } else {
         inst.bandwidth_in
     };
-    let mut mbps = if eff_out > 0 && eff_in > 0 {
+    if eff_out > 0 && eff_in > 0 {
         eff_out.min(eff_in)
     } else {
         eff_out.max(eff_in)
-    };
+    }
+}
+
+/// 有效基础网卡限速（MB/s，不含临时滥用防护限速）
+pub fn base_nic_rate_mbs(inst: &InstanceRow) -> Option<f64> {
+    nic_rate_from_mbps(base_bandwidth_mbps(inst))
+}
+
+/// PVE 网卡限速（MB/s）：由带宽 Mbps 换算，超额限速与临时滥用防护均取最严格值
+pub fn nic_rate_mbs(inst: &InstanceRow) -> Option<f64> {
+    let mut mbps = base_bandwidth_mbps(inst);
     if let Some(cap) = &inst.protection_state.network {
         mbps = super::protection::capped(mbps, cap.limit);
     }
-    if mbps <= 0 {
-        return None;
+    nic_rate_from_mbps(mbps)
+}
+
+pub fn format_rate_value(rate: f64) -> String {
+    if (rate - rate.round()).abs() < 1e-6 {
+        format!("{}", rate.round() as i64)
+    } else {
+        let s = format!("{rate:.3}");
+        s.trim_end_matches('0').trim_end_matches('.').to_string()
     }
-    let val = ((mbps as f64 / 8.0) * 100.0).round() / 100.0;
-    Some(val.max(0.1))
 }
 
 pub(super) fn format_rate(rate: Option<f64>) -> String {
     match rate {
-        Some(r) => {
-            if (r - r.round()).abs() < 1e-6 {
-                format!(",rate={}", r.round() as i64)
-            } else {
-                let s = format!("{r:.2}");
-                format!(",rate={}", s.trim_end_matches('0').trim_end_matches('.'))
+        Some(r) if r > 0.0 => format!(",rate={}", format_rate_value(r)),
+        _ => String::new(),
+    }
+}
+
+/// 从 PVE 网卡配置字符串中提取 rate 参数（MB/s）
+pub fn extract_nic_rate(raw: &str) -> Option<f64> {
+    for part in raw.split(',') {
+        if let Some(val) = part.trim().strip_prefix("rate=") {
+            if let Ok(parsed) = val.trim().parse::<f64>() {
+                if parsed.is_finite() && parsed > 0.0 {
+                    return Some(parsed);
+                }
             }
         }
-        None => String::new(),
     }
+    None
+}
+
+/// 去掉 PVE 网卡配置中的 rate 参数（用于基线漂移比对，避免把临时限速当配置漂移）
+pub fn strip_nic_rate(raw: &str) -> String {
+    raw.split(',')
+        .map(str::trim)
+        .filter(|part| !part.is_empty() && !part.starts_with("rate="))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// 仅替换/新增/移除 PVE 网卡配置中的 rate 参数，完整保留其余字段
+pub fn replace_nic_rate(raw: &str, rate: Option<f64>) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    let mut replaced = false;
+    for part in raw.split(',') {
+        let trimmed = part.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.starts_with("rate=") {
+            if let Some(r) = rate.filter(|v| v.is_finite() && *v > 0.0) {
+                if !replaced {
+                    parts.push(format!("rate={}", format_rate_value(r)));
+                    replaced = true;
+                }
+            }
+            continue;
+        }
+        parts.push(trimmed.to_string());
+    }
+    if !replaced {
+        if let Some(r) = rate.filter(|v| v.is_finite() && *v > 0.0) {
+            parts.push(format!("rate={}", format_rate_value(r)));
+        }
+    }
+    parts.join(",")
+}
+
+/// 从实时 PVE 配置读取 cpulimit
+pub fn extract_live_cpulimit(cfg: &PveConfig) -> Option<f64> {
+    cfg.get("cpulimit")
+        .and_then(|v| v.as_f64().or_else(|| crate::pve::types::value_to_string(v).parse::<f64>().ok()))
+        .filter(|v| v.is_finite() && *v >= 0.0)
+}
+
+/// 判断是否为 PVE digest 并发冲突错误
+pub fn is_digest_conflict(err: &crate::pve::types::PveError) -> bool {
+    let msg = err.message.to_ascii_lowercase();
+    msg.contains("digest") || msg.contains("modified configuration")
+}
+
+/// Agent 接管模式下协调 cpulimit：未修改 CPU 基础配置时不下发；若实时 PVE 处于更严格临时限额则不抬高
+pub fn resolve_agent_cpulimit(
+    inst: &InstanceRow,
+    existing_cfg: &PveConfig,
+    cpu_base_changed: bool,
+    old_base_cpulimit: Option<f64>,
+) -> Option<f64> {
+    if !cpu_base_changed {
+        return None;
+    }
+    let desired_base = cpu_limit_value(inst.cpu, inst.cpu_allowance);
+    let live = extract_live_cpulimit(existing_cfg);
+    let has_reported_cap = inst.protection_state.cpu.is_some();
+    let live_is_capped = match (live, old_base_cpulimit) {
+        (Some(l), Some(old)) if l > 0.0 && (old == 0.0 || l + 1e-6 < old) => true,
+        (Some(l), None) if l > 0.0 && (desired_base == 0.0 || l + 1e-6 < desired_base) => true,
+        _ => false,
+    };
+    if has_reported_cap || live_is_capped {
+        if desired_base > 0.0 && live.map(|l| l == 0.0 || desired_base + 1e-6 < l).unwrap_or(false) {
+            return Some(desired_base);
+        }
+        return None;
+    }
+    Some(desired_base)
+}
+
+/// Agent 接管模式下协调网卡 rate：未修改带宽配置时保留实时限速；若实时 PVE 处于更严格临时限速则不抬高
+pub fn resolve_agent_nic_rate(
+    inst: &InstanceRow,
+    existing_net_spec: Option<&str>,
+    net_base_changed: bool,
+    old_base_rate_mbs: Option<f64>,
+) -> Option<f64> {
+    let live = existing_net_spec.and_then(extract_nic_rate);
+    if !net_base_changed {
+        return live.or_else(|| nic_rate_mbs(inst));
+    }
+    let desired_base = base_nic_rate_mbs(inst);
+    let has_reported_cap = inst.protection_state.network.is_some();
+    let live_is_capped = match (live, old_base_rate_mbs) {
+        (Some(l), Some(old)) if l > 0.0 && l + 1e-6 < old => true,
+        (Some(l), None) if l > 0.0 && desired_base.map(|d| l + 1e-6 < d).unwrap_or(true) => true,
+        _ => false,
+    };
+    if has_reported_cap || live_is_capped {
+        if let Some(d) = desired_base {
+            if live.map(|l| d + 1e-6 < l).unwrap_or(true) {
+                return Some(d);
+            }
+        }
+        return live;
+    }
+    desired_base
 }
 
 /// 公网 IPv6 网卡（eth1 / net1）的 MAC：由主网卡 MAC 派生

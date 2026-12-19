@@ -34,6 +34,7 @@ pub async fn reset_traffic(
     } else {
         inst.traffic_reset_at
     };
+    let old_rate = crate::services::spec::base_nic_rate_mbs(&inst);
     state
         .db
         .execute(
@@ -45,7 +46,14 @@ pub async fn reset_traffic(
         .await?;
     let _ = state.kv.del(&format!("traffic-suspend:{}", inst.id)).await;
     if inst.traffic_throttled {
-        let _ = enqueue_task(state, EnqueueOptions::new(inst.id, "APPLY_LIMITS").non_exclusive()).await;
+        crate::services::protection::bump_node_version(&state.db, inst.node_id).await;
+        let _ = enqueue_task(
+            state,
+            EnqueueOptions::new(inst.id, "APPLY_LIMITS")
+                .with_payload(json!({ "netChanged": true, "oldNetRate": old_rate }))
+                .non_exclusive(),
+        )
+        .await;
     }
     if inst.status == "SUSPENDED" && inst.suspend_reason.as_deref() == Some("TRAFFIC") {
         let _ = enqueue_task(state, EnqueueOptions::new(inst.id, "UNSUSPEND").non_exclusive()).await;

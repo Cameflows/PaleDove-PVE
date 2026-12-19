@@ -104,12 +104,27 @@ pub fn instance_drift(
         }
     };
 
+    let agent_managed = node.agent_manages_protection();
+    let rules = crate::services::protection::parse_rules(inst.resource_protection.as_ref());
+    let cpu_prot_active = agent_managed
+        && (rules.cpu.is_some_and(|r| r.enabled) || inst.protection_state.cpu.is_some());
+    let net_prot_active = agent_managed
+        && (rules.network.is_some_and(|r| r.enabled) || inst.protection_state.network.is_some());
+
     for (k, v) in baseline_config(inst) {
         let mut actual = remote.config.get(&k).cloned();
         if matches!(k.as_str(), "cpulimit" | "cpuunits") {
             let numeric = |n: &Value| n.as_f64().or_else(|| n.as_str()?.parse::<f64>().ok());
             if let (Some(expected), Some(current)) = (numeric(&v), actual.as_ref().and_then(numeric)) {
                 if (expected - current).abs() < 1e-6 {
+                    continue;
+                }
+                // Agent-enforced temporary CPU cap is stricter than base quota: never treat as drift.
+                if k == "cpulimit"
+                    && cpu_prot_active
+                    && current > 0.0
+                    && (expected == 0.0 || current + 1e-6 < expected)
+                {
                     continue;
                 }
             }
@@ -163,12 +178,23 @@ pub fn instance_drift(
 
     match build_primary_net(inst, node, ip_addr) {
         Ok(want0) => {
-            push(
-                "network",
-                "net0",
-                Some(want0.net0),
-                norm_val(remote.config.get("net0")),
-            );
+            let actual_net0 = norm_val(remote.config.get("net0"));
+            let net0_agent_capped = net_prot_active
+                && actual_net0.as_deref().is_some_and(|act| {
+                    crate::services::spec::strip_nic_rate(act)
+                        == crate::services::spec::strip_nic_rate(&want0.net0)
+                        && match (
+                            crate::services::spec::extract_nic_rate(act),
+                            crate::services::spec::base_nic_rate_mbs(inst),
+                        ) {
+                            (Some(cur), Some(base)) => cur > 0.0 && cur + 1e-6 < base,
+                            (Some(cur), None) => cur > 0.0,
+                            _ => false,
+                        }
+                });
+            if !net0_agent_capped {
+                push("network", "net0", Some(want0.net0), actual_net0);
+            }
             if let Some(ci0) = want0.ipconfig0 {
                 push(
                     "network",
@@ -178,12 +204,28 @@ pub fn instance_drift(
                 );
             }
             let want1 = build_ipv6_net(inst, node);
-            push(
-                "network",
-                "net1",
-                want1.as_ref().map(|w| w.net1.clone()),
-                norm_val(remote.config.get("net1")),
-            );
+            let actual_net1 = norm_val(remote.config.get("net1"));
+            let net1_agent_capped = net_prot_active
+                && want1.as_ref().zip(actual_net1.as_deref()).is_some_and(|(w, act)| {
+                    crate::services::spec::strip_nic_rate(act)
+                        == crate::services::spec::strip_nic_rate(&w.net1)
+                        && match (
+                            crate::services::spec::extract_nic_rate(act),
+                            crate::services::spec::base_nic_rate_mbs(inst),
+                        ) {
+                            (Some(cur), Some(base)) => cur > 0.0 && cur + 1e-6 < base,
+                            (Some(cur), None) => cur > 0.0,
+                            _ => false,
+                        }
+                });
+            if !net1_agent_capped {
+                push(
+                    "network",
+                    "net1",
+                    want1.as_ref().map(|w| w.net1.clone()),
+                    actual_net1,
+                );
+            }
             let want_ci1 = want1.and_then(|w| w.ipconfig1);
             if want_ci1.is_some() || remote.config.contains_key("ipconfig1") {
                 push(
@@ -521,62 +563,106 @@ pub async fn sync_baseline(
     pve: &dyn PveApi,
 ) -> Result<(), AppError> {
     let rf = inst.pve_ref();
-    let remote = pve.get_instance(&rf).await?;
-    let (mut set, mut del) = split_pve_config(baseline_config(inst));
-    set.insert(
-        "description".to_string(),
-        json!(build_pve_description(inst.id, &inst.name, &inst.hostname)),
-    );
-    let primary = build_primary_net(inst, node, ip_addr)?;
-    set.insert("net0".to_string(), json!(primary.net0));
-    if let Some(ci0) = primary.ipconfig0 {
-        set.insert("ipconfig0".to_string(), json!(ci0));
-    }
-    if let Some(ns) = primary.nameserver {
-        set.insert("nameserver".to_string(), json!(ns));
-    }
-    if let Some(v6) = build_ipv6_net(inst, node) {
-        set.insert("net1".to_string(), json!(v6.net1));
-        if let Some(ci1) = v6.ipconfig1 {
-            set.insert("ipconfig1".to_string(), json!(ci1));
-        }
-    } else {
-        if remote.config.contains_key("net1") {
-            del.push("net1".to_string());
-        }
-        if remote.config.contains_key("ipconfig1") {
-            del.push("ipconfig1".to_string());
-        }
-    }
-
-    let vm = is_vm_type(&inst.r#type);
-    let root_key = if vm {
-        detect_qemu_root_key(&remote.config)
-    } else {
-        "rootfs".to_string()
-    };
-    if vm {
-        let io = disk_limits(inst);
-        if let Some(cur) = remote.config.get(&root_key) {
-            set.insert(
-                root_key.clone(),
-                json!(replace_disk_io(&value_to_string(cur), Some(&io))),
-            );
-        }
-        for (k, v) in &remote.config {
-            if is_volume_slot(k) && k.starts_with("scsi") {
-                set.insert(
-                    k.clone(),
-                    json!(replace_disk_io(&value_to_string(v), Some(&io))),
-                );
+    let agent_managed = node.agent_manages_protection();
+    let mut root_key_out = String::new();
+    for attempt in 0..3 {
+        let remote = pve.get_instance(&rf).await?;
+        let (mut set, mut del) = split_pve_config(baseline_config(inst));
+        if agent_managed {
+            // Preserve live stricter cpulimit managed by host Agent.
+            let base_cpu = crate::services::spec::cpu_limit_value(inst.cpu, inst.cpu_allowance);
+            if let Some(live_cpu) = crate::services::spec::extract_live_cpulimit(&remote.config) {
+                if live_cpu > 0.0 && (base_cpu == 0.0 || live_cpu + 1e-6 < base_cpu) {
+                    set.remove("cpulimit");
+                }
             }
         }
+        if let Some(digest) = remote.config.get("digest") {
+            set.insert("digest".to_string(), digest.clone());
+        }
+        set.insert(
+            "description".to_string(),
+            json!(build_pve_description(inst.id, &inst.name, &inst.hostname)),
+        );
+        let primary = build_primary_net(inst, node, ip_addr)?;
+        let net0 = if agent_managed {
+            let rate = crate::services::spec::resolve_agent_nic_rate(
+                inst,
+                remote.config.get("net0").and_then(Value::as_str),
+                false,
+                None,
+            );
+            crate::services::spec::replace_nic_rate(&primary.net0, rate)
+        } else {
+            primary.net0
+        };
+        set.insert("net0".to_string(), json!(net0));
+        if let Some(ci0) = primary.ipconfig0 {
+            set.insert("ipconfig0".to_string(), json!(ci0));
+        }
+        if let Some(ns) = primary.nameserver {
+            set.insert("nameserver".to_string(), json!(ns));
+        }
+        if let Some(v6) = build_ipv6_net(inst, node) {
+            let net1 = if agent_managed {
+                let rate = crate::services::spec::resolve_agent_nic_rate(
+                    inst,
+                    remote.config.get("net1").and_then(Value::as_str),
+                    false,
+                    None,
+                );
+                crate::services::spec::replace_nic_rate(&v6.net1, rate)
+            } else {
+                v6.net1
+            };
+            set.insert("net1".to_string(), json!(net1));
+            if let Some(ci1) = v6.ipconfig1 {
+                set.insert("ipconfig1".to_string(), json!(ci1));
+            }
+        } else {
+            if remote.config.contains_key("net1") {
+                del.push("net1".to_string());
+            }
+            if remote.config.contains_key("ipconfig1") {
+                del.push("ipconfig1".to_string());
+            }
+        }
+
+        let vm = is_vm_type(&inst.r#type);
+        let root_key = if vm {
+            detect_qemu_root_key(&remote.config)
+        } else {
+            "rootfs".to_string()
+        };
+        root_key_out = root_key.clone();
+        if vm {
+            let io = disk_limits(inst);
+            if let Some(cur) = remote.config.get(&root_key) {
+                set.insert(
+                    root_key.clone(),
+                    json!(replace_disk_io(&value_to_string(cur), Some(&io))),
+                );
+            }
+            for (k, v) in &remote.config {
+                if is_volume_slot(k) && k.starts_with("scsi") {
+                    set.insert(
+                        k.clone(),
+                        json!(replace_disk_io(&value_to_string(v), Some(&io))),
+                    );
+                }
+            }
+        }
+        match pve.update_config(&rf, set, &del).await {
+            Ok(()) => break,
+            Err(e) if crate::services::spec::is_digest_conflict(&e) && attempt < 2 => continue,
+            Err(e) => return Err(AppError::from(e)),
+        }
     }
-    pve.update_config(&rf, set, &del).await?;
-    pve.resize_disk(&rf, &root_key, inst.disk).await?;
+    pve.resize_disk(&rf, &root_key_out, inst.disk).await?;
     if is_nat_type(&inst.r#type) {
         bump_portmap_version(&state.kv, inst.node_id).await;
     }
+    crate::services::protection::bump_node_version(&state.db, inst.node_id).await;
     if inst.status == "SUSPENDED" && pve.get_instance_state(&rf).await?.status == "Running" {
         pve.set_state(&rf, "stop", true, 30).await?;
     }
@@ -611,6 +697,7 @@ pub async fn repair_network(
     };
     let rf = inst.pve_ref();
     let remote = pve.get_instance(&rf).await?;
+    let agent_managed = node.agent_manages_protection();
     let primary = build_primary_net(inst, &node, ip_addr)?;
     let v6 = build_ipv6_net(inst, &node);
     let running = remote.status == "Running";
@@ -629,8 +716,32 @@ pub async fn repair_network(
         .get("ipconfig0")
         .map(value_to_string)
         .unwrap_or_default();
-    let changed = cur_net0 != primary.net0
-        || cur_net1 != v6.as_ref().map(|w| w.net1.as_str()).unwrap_or("")
+    let want_net0 = if agent_managed {
+        let rate = crate::services::spec::resolve_agent_nic_rate(
+            inst,
+            (!cur_net0.is_empty()).then_some(cur_net0.as_str()),
+            false,
+            None,
+        );
+        crate::services::spec::replace_nic_rate(&primary.net0, rate)
+    } else {
+        primary.net0
+    };
+    let want_net1 = v6.as_ref().map(|w| {
+        if agent_managed {
+            let rate = crate::services::spec::resolve_agent_nic_rate(
+                inst,
+                (!cur_net1.is_empty()).then_some(cur_net1.as_str()),
+                false,
+                None,
+            );
+            crate::services::spec::replace_nic_rate(&w.net1, rate)
+        } else {
+            w.net1.clone()
+        }
+    });
+    let changed = cur_net0 != want_net0
+        || cur_net1 != want_net1.as_deref().unwrap_or("")
         || primary
             .ipconfig0
             .as_deref()
@@ -640,29 +751,62 @@ pub async fn repair_network(
         pve.set_state(&rf, "stop", true, 30).await?;
     }
     let update_res = async {
-        let mut set = PveConfig::new();
-        let mut del = Vec::new();
-        set.insert("net0".to_string(), json!(primary.net0));
-        if let Some(ci0) = primary.ipconfig0 {
-            set.insert("ipconfig0".to_string(), json!(ci0));
-        }
-        if let Some(ns) = primary.nameserver {
-            set.insert("nameserver".to_string(), json!(ns));
-        }
-        if let Some(v6) = v6 {
-            set.insert("net1".to_string(), json!(v6.net1));
-            if let Some(ci1) = v6.ipconfig1 {
-                set.insert("ipconfig1".to_string(), json!(ci1));
+        for attempt in 0..3 {
+            let latest = if attempt == 0 { remote.clone() } else { pve.get_instance(&rf).await? };
+            let mut set = PveConfig::new();
+            let mut del = Vec::new();
+            if let Some(digest) = latest.config.get("digest") {
+                set.insert("digest".to_string(), digest.clone());
             }
-        } else {
-            if remote.config.contains_key("net1") {
-                del.push("net1".to_string());
+            let net0_val = if agent_managed {
+                let r = crate::services::spec::resolve_agent_nic_rate(
+                    inst,
+                    latest.config.get("net0").and_then(Value::as_str),
+                    false,
+                    None,
+                );
+                crate::services::spec::replace_nic_rate(&want_net0, r)
+            } else {
+                want_net0.clone()
+            };
+            set.insert("net0".to_string(), json!(net0_val));
+            if let Some(ref ci0) = primary.ipconfig0 {
+                set.insert("ipconfig0".to_string(), json!(ci0));
             }
-            if remote.config.contains_key("ipconfig1") {
-                del.push("ipconfig1".to_string());
+            if let Some(ref ns) = primary.nameserver {
+                set.insert("nameserver".to_string(), json!(ns));
+            }
+            if let (Some(w_net1), Some(v6_cfg)) = (&want_net1, &v6) {
+                let net1_val = if agent_managed {
+                    let r = crate::services::spec::resolve_agent_nic_rate(
+                        inst,
+                        latest.config.get("net1").and_then(Value::as_str),
+                        false,
+                        None,
+                    );
+                    crate::services::spec::replace_nic_rate(w_net1, r)
+                } else {
+                    w_net1.clone()
+                };
+                set.insert("net1".to_string(), json!(net1_val));
+                if let Some(ref ci1) = v6_cfg.ipconfig1 {
+                    set.insert("ipconfig1".to_string(), json!(ci1));
+                }
+            } else {
+                if latest.config.contains_key("net1") {
+                    del.push("net1".to_string());
+                }
+                if latest.config.contains_key("ipconfig1") {
+                    del.push("ipconfig1".to_string());
+                }
+            }
+            match pve.update_config(&rf, set, &del).await {
+                Ok(()) => return Ok(()),
+                Err(e) if crate::services::spec::is_digest_conflict(&e) && attempt < 2 => continue,
+                Err(e) => return Err(e),
             }
         }
-        pve.update_config(&rf, set, &del).await
+        Ok(())
     }
     .await;
     if cold {
@@ -675,6 +819,7 @@ pub async fn repair_network(
     if is_nat_type(&inst.r#type) {
         bump_portmap_version(&state.kv, inst.node_id).await;
     }
+    crate::services::protection::bump_node_version(&state.db, inst.node_id).await;
     if running && !cold {
         let cmd = vec![
             "sh".to_string(),

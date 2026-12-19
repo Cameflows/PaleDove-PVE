@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/paledove/agent/internal/buildinfo"
@@ -24,6 +25,7 @@ import (
 	"github.com/paledove/agent/internal/nodetest"
 	"github.com/paledove/agent/internal/panel"
 	"github.com/paledove/agent/internal/portmap"
+	"github.com/paledove/agent/internal/protection"
 	"github.com/paledove/agent/internal/pve"
 	"github.com/paledove/agent/internal/traffic"
 	"github.com/paledove/agent/internal/upgrade"
@@ -78,6 +80,7 @@ type reportResponse struct {
 	IPv4Checks   []nodetest.IPv4Job    `json:"ipv4Checks"`
 	Traffic      *traffic.Targets      `json:"traffic"`
 	GuestJobs    []guestexec.Job       `json:"guestJobs"`
+	Protection   *protection.Hint      `json:"protection"`
 }
 
 type Agent struct {
@@ -92,6 +95,7 @@ type Agent struct {
 	inst       *instances.Reporter
 	egress     *egress.Manager
 	portmap    *portmap.Manager
+	protection *protection.Manager
 	traffic    *traffic.Targets
 	accounting *traffic.Collector
 	guest      *guestexec.Runner
@@ -100,6 +104,14 @@ type Agent struct {
 func New(cfg config.Config) *Agent {
 	client := panel.New(cfg)
 	pveClient := pve.New()
+	accounting := traffic.New()
+	protMgr := protection.NewManager(
+		protection.NewPanelAdapter(client),
+		protection.NewPVECollector(pveClient, accounting),
+		protection.NewPVEExecutor(pveClient),
+		protection.NewFileStore(protection.DefaultStoreDir),
+		protection.NewRealClock(),
+	)
 	return &Agent{
 		panel:      client,
 		cpu:        hostinfo.NewCPUSampler(),
@@ -111,8 +123,9 @@ func New(cfg config.Config) *Agent {
 		inst:       instances.New(),
 		egress:     egress.New(),
 		portmap:    portmap.New(),
+		protection: protMgr,
 		guest:      guestexec.New(),
-		accounting: traffic.New(),
+		accounting: accounting,
 		ksm:        ksm.New(),
 	}
 }
@@ -209,12 +222,26 @@ func (a *Agent) report(ctx context.Context) (time.Duration, error) {
 		a.egress.MaybeSync(ctx, a.panel, r.Egress)
 		// NAT 端口映射：配置版本变化时拉取并原子刷新 nftables 规则
 		a.portmap.MaybeSync(ctx, a.panel, r.Portmap)
+		// 本地资源滥用防护：向独立防护 goroutine 发送非阻塞版本提示
+		if a.protection != nil && r.Protection != nil {
+			a.protection.NotifyHint(r.Protection)
+		}
 	}
 	return time.Duration(r.Interval) * time.Second, nil
 }
 
-// Run 定时上报宿主机状态，按面板回复调整上报间隔。
+// Run 定时上报宿主机状态，并独立启动宿主机本地资源防护 goroutine（不依赖心跳成功）。
 func (a *Agent) Run(ctx context.Context) {
+	var wg sync.WaitGroup
+	if a.protection != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			a.protection.Run(ctx)
+		}()
+	}
+	defer wg.Wait()
+
 	interval := defaultInterval
 	failures := 0
 	for {

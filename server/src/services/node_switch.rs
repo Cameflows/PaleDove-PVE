@@ -518,6 +518,8 @@ pub async fn run_switch(
                 bump_portmap_version(&state.kv, source.id).await;
                 bump_portmap_version(&state.kv, target.id).await;
             }
+            crate::services::protection::bump_node_version(&state.db, source.id).await;
+            crate::services::protection::bump_node_version(&state.db, target.id).await;
             state
                 .db
                 .execute(
@@ -604,6 +606,9 @@ pub async fn run_switch(
         bump_portmap_version(&state.kv, source.id).await;
         bump_portmap_version(&state.kv, target.id).await;
     }
+    crate::services::protection::clear_instance_protection(&state.db, m.inst.id).await;
+    crate::services::protection::bump_node_version(&state.db, source.id).await;
+    crate::services::protection::bump_node_version(&state.db, target.id).await;
     if let Some(fresh) = find_instance_by_id(&state.db, m.inst.id).await? {
         enforce_traffic_limit(state, &fresh).await;
     }

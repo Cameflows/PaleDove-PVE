@@ -827,6 +827,14 @@ async fn patch_node(
     {
         crate::services::portmap::bump_portmap_version(&st.kv, id).await;
     }
+    if node.pve_node != ex.pve_node
+        || node.public_ip != ex.public_ip
+        || node.public_ipv6 != ex.public_ipv6
+        || node.nat_cidr != ex.nat_cidr
+        || node.ipv6_subnet != ex.ipv6_subnet
+    {
+        crate::services::protection::bump_node_version(&st.db, id).await;
+    }
     st.pve.invalidate(id).await;
     st.kv.invalidate_cache(&["catalog"]).await;
     log_activity(
@@ -1022,10 +1030,77 @@ async fn put_traffic_source(
     tx.commit().await?;
     if changed > 0 {
         let _ = st.kv.del(&format!("traffic:pve:paused:{id}")).await;
+        crate::services::protection::bump_node_version(&st.db, id).await;
         log_activity(&st, Some(&ctx.0.ip), Some(admin.id), "admin.node_traffic_source",
             Some(&format!("node={id} source={source}"))).await;
     }
     Ok(Json(json!({ "trafficSource": source })))
+}
+
+async fn get_node_protection(
+    State(st): State<AppState>,
+    AdminUser(_): AdminUser,
+    Path(id): Path<i32>,
+) -> Result<Json<Value>, AppError> {
+    let node = load_node(&st, id).await?;
+    Ok(Json(
+        crate::services::protection::get_node_protection_overview(&st, &node).await?,
+    ))
+}
+
+async fn post_node_protection_sync(
+    State(st): State<AppState>,
+    ctx: ReqCtx,
+    AdminUser(admin): AdminUser,
+    Path(id): Path<i32>,
+) -> Result<Json<Value>, AppError> {
+    let _ = load_node(&st, id).await?;
+    crate::services::protection::bump_node_version(&st.db, id).await;
+    let fresh = load_node(&st, id).await?;
+    log_activity(
+        &st,
+        Some(&ctx.0.ip),
+        Some(admin.id),
+        "admin.node_protection_sync",
+        Some(&format!("node={id} version={}", fresh.protection_rule_version)),
+    )
+    .await;
+    Ok(Json(
+        crate::services::protection::get_node_protection_overview(&st, &fresh).await?,
+    ))
+}
+
+#[derive(Deserialize)]
+struct ProtectionModeRequest {
+    mode: String,
+    #[serde(default)]
+    force: bool,
+}
+
+async fn put_node_protection_mode(
+    State(st): State<AppState>,
+    ctx: ReqCtx,
+    AdminUser(admin): AdminUser,
+    Path(id): Path<i32>,
+    Json(body): Json<ProtectionModeRequest>,
+) -> Result<Json<Value>, AppError> {
+    let node = load_node(&st, id).await?;
+    let res = crate::services::protection::switch_node_protection_mode(
+        &st,
+        &node,
+        body.mode.trim(),
+        body.force,
+    )
+    .await?;
+    log_activity(
+        &st,
+        Some(&ctx.0.ip),
+        Some(admin.id),
+        "admin.node_protection_mode",
+        Some(&format!("node={id} mode={} force={}", body.mode.trim(), body.force)),
+    )
+    .await;
+    Ok(Json(res))
 }
 
 async fn post_agent_command(
@@ -1586,6 +1661,9 @@ pub fn router() -> Router<AppState> {
         .route("/api/admin/nodes/{id}/resources", get(get_resources))
         .route("/api/admin/nodes/{id}/ksm", put(put_ksm))
         .route("/api/admin/nodes/{id}/traffic-source", put(put_traffic_source))
+        .route("/api/admin/nodes/{id}/protection", get(get_node_protection))
+        .route("/api/admin/nodes/{id}/protection/sync", post(post_node_protection_sync))
+        .route("/api/admin/nodes/{id}/protection/mode", put(put_node_protection_mode))
         .route("/api/admin/nodes/{id}/agent-command", post(post_agent_command))
         .route("/api/admin/nodes/{id}/egress", get(get_egress).post(post_egress))
         .route("/api/admin/nodes/{id}/egress/enabled", put(put_egress_enabled))

@@ -139,6 +139,19 @@ impl MockPveClient {
         }
     }
 
+    fn config_digest(cfg: &PveConfig) -> String {
+        let mut keys: Vec<&String> = cfg.keys().filter(|k| k.as_str() != "digest").collect();
+        keys.sort();
+        let mut buf = String::new();
+        for k in keys {
+            buf.push_str(k);
+            buf.push('=');
+            buf.push_str(&value_to_string(&cfg[k]));
+            buf.push('\n');
+        }
+        crate::crypto::sha256_hex(buf.as_bytes())[..40].to_string()
+    }
+
     fn find_vmid(st: &MockState, rf: &PveRef) -> Result<i32, PveError> {
         if let Some(id) = rf.vmid {
             if st.guests.contains_key(&id) {
@@ -209,6 +222,14 @@ impl MockPveClient {
             None
         };
         let description = g.config.get("description").map(value_to_string).unwrap_or_default();
+        let cpus = g
+            .config
+            .get("cores")
+            .and_then(|v| value_to_string(v).parse::<f64>().ok())
+            .filter(|v| *v > 0.0)
+            .unwrap_or(1.0);
+        let mut config = g.config.clone();
+        config.insert("digest".into(), json!(Self::config_digest(&g.config)));
         PveInstanceFull {
             vmid: g.vmid,
             name: g.name.clone(),
@@ -217,11 +238,12 @@ impl MockPveClient {
             status: g.status.clone(),
             template: false,
             description,
-            config: g.config.clone(),
+            config,
             created_at: g.created_at.clone(),
             state: Some(PveInstanceState {
                 status: g.status.clone(),
                 cpu_ratio: Some(if running { g.cpu_ratio.unwrap_or(cpu_ratio) } else { 0.0 }),
+                cpus: Some(cpus),
                 disk_read_bytes: Some(g.disk_read),
                 disk_write_bytes: Some(g.disk_write),
                 nic_bytes: g.nic_bytes.clone(),
@@ -486,10 +508,19 @@ impl PveApi for MockPveClient {
         Ok(())
     }
 
-    async fn update_config(&self, rf: &PveRef, set: PveConfig, del: &[String]) -> Result<(), PveError> {
+    async fn update_config(&self, rf: &PveRef, mut set: PveConfig, del: &[String]) -> Result<(), PveError> {
         let mut st = self.load().await;
         let vmid = Self::find_vmid(&st, rf)?;
         if let Some(g) = st.guests.get_mut(&vmid) {
+            if let Some(expected) = set.remove("digest").and_then(|v| v.as_str().map(ToString::to_string)) {
+                let actual = Self::config_digest(&g.config);
+                if expected != actual {
+                    return Err(PveError::new(
+                        "detected modified configuration - file changed by other user? Try again.",
+                        400,
+                    ));
+                }
+            }
             for k in del {
                 g.config.remove(k);
             }

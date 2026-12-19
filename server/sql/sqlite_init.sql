@@ -165,6 +165,14 @@ CREATE TABLE IF NOT EXISTS "Node" (
     "imageIds" JSONB,
     "enabled" BOOLEAN NOT NULL DEFAULT true,
     "status" TEXT NOT NULL DEFAULT 'UNKNOWN',
+    "protectionMode" TEXT NOT NULL DEFAULT 'panel',
+    "protectionHandover" TEXT NOT NULL DEFAULT 'NONE',
+    "protectionGeneration" BIGINT NOT NULL DEFAULT 1,
+    "protectionRuleVersion" BIGINT NOT NULL DEFAULT 1,
+    "protectionSyncedVersion" BIGINT,
+    "protectionSyncedAt" DATETIME,
+    "protectionReportedAt" DATETIME,
+    "protectionError" TEXT,
     "lastCheckedAt" DATETIME,
     "lastError" TEXT,
     "sortOrder" INTEGER NOT NULL DEFAULT 0,
@@ -300,6 +308,7 @@ CREATE TABLE IF NOT EXISTS "Instance" (
     "name" TEXT NOT NULL,
     "vmid" INTEGER,
     "protectionState" TEXT,
+    "protectionRuntime" TEXT,
     "hostname" TEXT NOT NULL,
     "userId" INTEGER NOT NULL,
     "planId" INTEGER,
@@ -866,6 +875,44 @@ CREATE TABLE IF NOT EXISTS "_NodeToProduct" (
     CONSTRAINT "_NodeToProduct_B_fkey" FOREIGN KEY ("B") REFERENCES "Product" ("id") ON DELETE CASCADE ON UPDATE CASCADE
 );
 
+-- CreateTable
+CREATE TABLE IF NOT EXISTS "ProtectionCommand" (
+    "id" TEXT NOT NULL PRIMARY KEY,
+    "nodeId" INTEGER NOT NULL,
+    "instanceId" INTEGER NOT NULL,
+    "vmid" INTEGER,
+    "instanceName" TEXT NOT NULL,
+    "kind" TEXT NOT NULL,
+    "action" TEXT NOT NULL DEFAULT 'RELEASE',
+    "status" TEXT NOT NULL DEFAULT 'PENDING',
+    "requestedBy" INTEGER,
+    "error" TEXT,
+    "createdAt" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    "completedAt" DATETIME,
+    CONSTRAINT "ProtectionCommand_nodeId_fkey" FOREIGN KEY ("nodeId") REFERENCES "Node" ("id") ON DELETE CASCADE ON UPDATE CASCADE,
+    CONSTRAINT "ProtectionCommand_instanceId_fkey" FOREIGN KEY ("instanceId") REFERENCES "Instance" ("id") ON DELETE CASCADE ON UPDATE CASCADE
+);
+
+-- CreateTable
+CREATE TABLE IF NOT EXISTS "ProtectionEvent" (
+    "id" INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
+    "nodeId" INTEGER NOT NULL,
+    "instanceId" INTEGER,
+    "instanceName" TEXT,
+    "vmid" INTEGER,
+    "kind" TEXT NOT NULL,
+    "action" TEXT NOT NULL,
+    "source" TEXT NOT NULL,
+    "limitValue" INTEGER,
+    "usagePercent" REAL,
+    "reason" TEXT,
+    "error" TEXT,
+    "eventKey" TEXT,
+    "createdAt" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT "ProtectionEvent_nodeId_fkey" FOREIGN KEY ("nodeId") REFERENCES "Node" ("id") ON DELETE CASCADE ON UPDATE CASCADE,
+    CONSTRAINT "ProtectionEvent_instanceId_fkey" FOREIGN KEY ("instanceId") REFERENCES "Instance" ("id") ON DELETE SET NULL ON UPDATE CASCADE
+);
+
 -- CreateIndex
 CREATE UNIQUE INDEX IF NOT EXISTS "User_email_key" ON "User"("email");
 
@@ -1132,4 +1179,19 @@ CREATE UNIQUE INDEX IF NOT EXISTS "_NodeToProduct_AB_unique" ON "_NodeToProduct"
 
 -- CreateIndex
 CREATE INDEX IF NOT EXISTS "_NodeToProduct_B_index" ON "_NodeToProduct"("B");
+
+-- CreateIndex
+CREATE INDEX IF NOT EXISTS "ProtectionCommand_nodeId_status_idx" ON "ProtectionCommand"("nodeId", "status");
+
+-- CreateIndex
+CREATE INDEX IF NOT EXISTS "ProtectionCommand_instanceId_createdAt_idx" ON "ProtectionCommand"("instanceId", "createdAt");
+
+-- CreateIndex
+CREATE INDEX IF NOT EXISTS "ProtectionEvent_instanceId_createdAt_idx" ON "ProtectionEvent"("instanceId", "createdAt");
+
+-- CreateIndex
+CREATE INDEX IF NOT EXISTS "ProtectionEvent_nodeId_createdAt_idx" ON "ProtectionEvent"("nodeId", "createdAt");
+
+-- CreateIndex
+CREATE UNIQUE INDEX IF NOT EXISTS "ProtectionEvent_nodeId_eventKey_key" ON "ProtectionEvent"("nodeId", "eventKey");
 
