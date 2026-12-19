@@ -12,7 +12,9 @@ use crate::db::Param;
 use crate::db_params;
 use crate::error::AppError;
 use crate::i18n::{run_with_locale, t, t_vars, Locale};
-use crate::middleware::{log_activity, AdminUser, PageQuery, ReqCtx};
+use crate::middleware::{
+    default_page, default_page_size, log_activity, normalize_page, AdminUser, ReqCtx,
+};
 use crate::routes::instances::{
     admin_del_one, admin_detail_router, admin_get_one, hydrate_instances_dto, load_instance_dto,
 };
@@ -73,8 +75,10 @@ fn parse_opt_price(v: Option<&Value>) -> Result<Option<Decimal>, AppError> {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct AdminInstancesQuery {
-    #[serde(flatten)]
-    pg: PageQuery,
+    #[serde(default = "default_page")]
+    page: i64,
+    #[serde(default = "default_page_size")]
+    page_size: i64,
     #[serde(default)]
     q: Option<String>,
     #[serde(default)]
@@ -94,7 +98,7 @@ async fn list_instances(
     AdminUser(_): AdminUser,
     Query(q): Query<AdminInstancesQuery>,
 ) -> Result<Json<Value>, AppError> {
-    let (page, page_size, offset) = q.pg.normalized();
+    let (page, page_size, offset) = normalize_page(q.page, q.page_size);
     let inc_del = matches!(q.include_deleted.as_deref(), Some("true" | "1"));
     let mut params: Vec<Param> = Vec::new();
     let mut conds: Vec<String> = Vec::new();

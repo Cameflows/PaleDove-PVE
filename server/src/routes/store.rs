@@ -13,7 +13,8 @@ use crate::db_params;
 use crate::error::AppError;
 use crate::i18n::t;
 use crate::middleware::{
-    check_rate_limit, log_activity, AuthUser, ConsoleUser, PageQuery, ReqCtx,
+    check_rate_limit, default_page, default_page_size, log_activity, normalize_page, AuthUser,
+    ConsoleUser, PageQuery, ReqCtx,
 };
 use crate::services::aff::{aff_logs, aff_summary, withdraw_aff};
 use crate::services::billing::{redeem_code, PurchaseInput};
@@ -532,8 +533,10 @@ async fn get_dashboard(
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct BalanceLogQuery {
-    #[serde(flatten)]
-    pg: PageQuery,
+    #[serde(default = "default_page")]
+    page: i64,
+    #[serde(default = "default_page_size")]
+    page_size: i64,
     #[serde(default = "default_all")]
     kind: String,
     #[serde(default)]
@@ -549,7 +552,7 @@ async fn get_billing_logs(
     ConsoleUser(user): ConsoleUser,
     Query(q): Query<BalanceLogQuery>,
 ) -> Result<Json<Value>, AppError> {
-    let (page, page_size, offset) = q.pg.normalized();
+    let (page, page_size, offset) = normalize_page(q.page, q.page_size);
     const ALLOWED_LOG_TYPES: &[&str] = &[
         "RECHARGE", "REDEEM", "PURCHASE", "RENEW", "REFUND", "ADJUST", "TRANSFER", "MARKET",
         "TRAFFIC", "SWITCH", "AFF",
@@ -685,8 +688,10 @@ async fn get_billing_summary(
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct OrdersQuery {
-    #[serde(flatten)]
-    pg: PageQuery,
+    #[serde(default = "default_page")]
+    page: i64,
+    #[serde(default = "default_page_size")]
+    page_size: i64,
     #[serde(default)]
     status: Option<String>,
     #[serde(default)]
@@ -698,7 +703,7 @@ async fn get_billing_orders(
     ConsoleUser(user): ConsoleUser,
     Query(q): Query<OrdersQuery>,
 ) -> Result<Json<Value>, AppError> {
-    let (page, page_size, offset) = q.pg.normalized();
+    let (page, page_size, offset) = normalize_page(q.page, q.page_size);
     let mut params: Vec<Param> = vec![Param::from(user.id)];
     let mut conds = vec![r#"o."userId" = $1"#.to_string()];
     if let Some(s) = q.status.as_deref().filter(|s| !s.is_empty()) {
@@ -829,8 +834,10 @@ async fn post_aff_withdraw(
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct UserLogsQuery {
-    #[serde(flatten)]
-    pg: PageQuery,
+    #[serde(default = "default_page")]
+    page: i64,
+    #[serde(default = "default_page_size")]
+    page_size: i64,
     #[serde(default)]
     q: Option<String>,
     #[serde(default)]
@@ -842,7 +849,7 @@ async fn get_user_logs(
     ConsoleUser(user): ConsoleUser,
     Query(q): Query<UserLogsQuery>,
 ) -> Result<Json<Value>, AppError> {
-    let (page, page_size, offset) = q.pg.normalized();
+    let (page, page_size, offset) = normalize_page(q.page, q.page_size);
     let mut params: Vec<Param> = vec![Param::from(user.id)];
     let mut conds = vec![r#"a."userId" = $1"#.to_string()];
     if let Some(m) = q.module.as_deref().filter(|s| !s.is_empty()) {
@@ -1004,8 +1011,10 @@ async fn post_announcements_read(
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct MessagesQuery {
-    #[serde(flatten)]
-    pg: PageQuery,
+    #[serde(default = "default_page")]
+    page: i64,
+    #[serde(default = "default_page_size")]
+    page_size: i64,
     #[serde(default)]
     unread: Option<String>,
 }
@@ -1015,7 +1024,7 @@ async fn get_messages(
     AuthUser(user): AuthUser,
     Query(q): Query<MessagesQuery>,
 ) -> Result<Json<Value>, AppError> {
-    let (page, page_size, offset) = q.pg.normalized();
+    let (page, page_size, offset) = normalize_page(q.page, q.page_size);
     let unread_only = matches!(q.unread.as_deref(), Some("true" | "1"));
     let where_sql = if unread_only {
         r#""userId" = $1 AND "readAt" IS NULL"#

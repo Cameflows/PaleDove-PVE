@@ -13,7 +13,8 @@ use crate::db_params;
 use crate::error::AppError;
 use crate::i18n::{t, t_vars};
 use crate::middleware::{
-    check_rate_limit, log_activity, AdminUser, ConsoleUser, PageQuery, ReqCtx, RequestContext,
+    check_rate_limit, default_page, default_page_size, log_activity, normalize_page, AdminUser,
+    ConsoleUser, ReqCtx, RequestContext,
 };
 use crate::services::models::RealNameRow;
 use crate::services::realname::{
@@ -222,8 +223,10 @@ async fn check_realname(
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct AdminListQuery {
-    #[serde(flatten)]
-    paging: PageQuery,
+    #[serde(default = "default_page")]
+    page: i64,
+    #[serde(default = "default_page_size")]
+    page_size: i64,
     #[serde(default)]
     q: Option<String>,
     #[serde(default)]
@@ -235,7 +238,7 @@ async fn admin_list_realname(
     AdminUser(_admin): AdminUser,
     Query(q): Query<AdminListQuery>,
 ) -> Result<Json<Value>, AppError> {
-    let (page, page_size, offset) = q.paging.normalized();
+    let (page, page_size, offset) = normalize_page(q.page, q.page_size);
     let mut conds = Vec::new();
     let mut params: Vec<Param> = Vec::new();
     if let Some(ref st) = q.status {

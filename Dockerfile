@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1
-FROM node:22-bookworm-slim AS web-build
+FROM --platform=$BUILDPLATFORM node:22-bookworm-slim AS web-build
 
 RUN npm install --global pnpm@10.28.0
 
@@ -11,7 +11,8 @@ RUN --mount=type=cache,id=paledove-pnpm,target=/pnpm/store \
     pnpm install --store-dir=/pnpm/store
 RUN pnpm --filter @paledove/web build
 
-FROM rust:1.86-bookworm AS server-build
+FROM rust:1-bookworm AS server-build
+ARG TARGETARCH
 
 WORKDIR /app/server
 COPY server/Cargo.toml server/Cargo.lock ./
@@ -21,7 +22,7 @@ COPY server/locales ./locales
 
 RUN --mount=type=cache,id=paledove-cargo-registry,target=/usr/local/cargo/registry \
     --mount=type=cache,id=paledove-cargo-git,target=/usr/local/cargo/git \
-    --mount=type=cache,id=paledove-cargo-target,target=/app/server/target \
+    --mount=type=cache,id=paledove-cargo-target-${TARGETARCH},target=/app/server/target \
     cargo build --release --locked \
     && cp target/release/paledove-server /usr/local/bin/paledove-server
 

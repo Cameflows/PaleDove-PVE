@@ -2557,3 +2557,33 @@ async fn agent_local_resource_protection_handover_isolation_and_baseline_compat(
     assert_eq!(hb_after["protection"]["mode"], "panel");
     assert_eq!(hb_after["protection"]["generation"], 3);
 }
+
+#[tokio::test]
+async fn regression_paginated_query_params_without_flatten() {
+    let h = TestHarness::new(true).await;
+    run_seed(&h.state.db, &h.state.config).await.expect("seed");
+    let admin = h.login("admin", "AdminPassword123!").await;
+    let demo = h.login("demo", "demo123456").await;
+    for path in [
+        "/api/admin/users?page=1&pageSize=20",
+        "/api/admin/instances?page=1&pageSize=20&nodeId=1&userId=1",
+        "/api/admin/tasks?page=1&pageSize=20",
+        "/api/admin/logs?page=1&pageSize=20&userId=1",
+        "/api/admin/realname?page=1&pageSize=20",
+        "/api/messages?page=1&pageSize=20",
+    ] {
+        let (st, _, body) = h.req_json(Method::GET, path, Some(&admin), None, None).await;
+        assert_eq!(st, StatusCode::OK, "GET {path} failed: {body}");
+        assert!(body.get("items").and_then(|v| v.as_array()).is_some(), "GET {path}: {body}");
+    }
+    for path in [
+        "/api/tasks?page=1&pageSize=20",
+        "/api/billing/logs?page=1&pageSize=20",
+        "/api/billing/orders?page=1&pageSize=20",
+        "/api/logs?page=1&pageSize=20",
+    ] {
+        let (st, _, body) = h.req_json(Method::GET, path, Some(&demo), None, None).await;
+        assert_eq!(st, StatusCode::OK, "GET {path} failed: {body}");
+        assert!(body.get("items").and_then(|v| v.as_array()).is_some(), "GET {path}: {body}");
+    }
+}

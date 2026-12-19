@@ -17,7 +17,10 @@ use crate::db::Param;
 use crate::db_params;
 use crate::error::AppError;
 use crate::i18n::{t, t_vars};
-use crate::middleware::{check_rate_limit, log_activity, AdminUser, PageQuery, ReqCtx};
+use crate::middleware::{
+    check_rate_limit, default_page, default_page_size, log_activity, normalize_page, AdminUser,
+    ReqCtx,
+};
 use crate::services::announcements::email_announcement;
 use crate::services::mailer::{is_mail_configured, send_test_email, verify_mail_connection};
 use crate::services::models::{AnnouncementRow, NodeRow, OrderRow, TaskRow};
@@ -1272,11 +1275,15 @@ async fn post_mail_test(
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct TasksQuery {
-    #[serde(flatten)]
-    page: PageQuery,
+    #[serde(default = "default_page")]
+    page: i64,
+    #[serde(default = "default_page_size")]
+    page_size: i64,
+    #[serde(default)]
     status: Option<String>,
-    #[serde(rename = "type")]
+    #[serde(rename = "type", default)]
     kind: Option<String>,
+    #[serde(default)]
     q: Option<String>,
 }
 
@@ -1285,7 +1292,7 @@ async fn list_tasks(
     AdminUser(_): AdminUser,
     Query(q): Query<TasksQuery>,
 ) -> Result<Json<Value>, AppError> {
-    let (page, page_size, offset) = q.page.normalized();
+    let (page, page_size, offset) = normalize_page(q.page, q.page_size);
     let mut conds: Vec<String> = Vec::new();
     let mut params: Vec<Param> = Vec::new();
 
@@ -1382,10 +1389,15 @@ async fn list_tasks(
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct LogsQuery {
-    #[serde(flatten)]
-    page: PageQuery,
+    #[serde(default = "default_page")]
+    page: i64,
+    #[serde(default = "default_page_size")]
+    page_size: i64,
+    #[serde(default)]
     q: Option<String>,
+    #[serde(default)]
     user_id: Option<i32>,
+    #[serde(default)]
     module: Option<String>,
 }
 
@@ -1394,7 +1406,7 @@ async fn list_logs(
     AdminUser(_): AdminUser,
     Query(q): Query<LogsQuery>,
 ) -> Result<Json<Value>, AppError> {
-    let (page, page_size, offset) = q.page.normalized();
+    let (page, page_size, offset) = normalize_page(q.page, q.page_size);
     let mut conds: Vec<String> = Vec::new();
     let mut params: Vec<Param> = Vec::new();
 

@@ -4,7 +4,18 @@ Docker 镜像采用多阶段构建（Node 构建 `web/dist`、Rust 编译 `paled
 
 环境要求：Docker Engine 20.10+、Docker Compose 2.30+、可从面板容器访问的 PostgreSQL 14+ 与 Redis 6+。项目根目录 `.env` 同时供 Compose 读取端口设置和向面板传入环境变量。Compose 2.30 的 `env_file.format: raw` 保留传入应用的变量值中的 `$` 等字符；值直接填写，不添加单引号或双引号。
 
-Compose 使用本地源码构建 `paledove:local`，通过 `pull_policy: build` 指定构建行为。构建上下文需要包含根目录的 Docker 文件、`package.json`、`pnpm-lock.yaml`、`pnpm-workspace.yaml`，以及完整的 `server/` 和 `web/`。共用代码已合并到 `server/src/shared/`，由 `web/src/shared/` 引用，构建不再需要根目录 `shared/`；升级时需同步更新前后端源码、依赖清单和锁文件。
+Compose 默认拉取 GitHub Actions 自动构建的多架构预构建镜像 `ghcr.io/cameflows/paledove-pve:latest`（支持 `linux/amd64` 与 `linux/arm64`），可通过 `.env` 中的 `PALEDOVE_IMAGE` 指定版本标签（如 `ghcr.io/cameflows/paledove-pve:v0.1.0`）。如需改为本地源码构建，执行 `docker compose up -d --build panel` 即可。
+
+### GitHub 自动构建镜像（GHCR）
+
+仓库提供 [Docker Image Build and Publish](../.github/workflows/docker-publish.yml) 工作流：
+
+- **自动触发**：推送面板版本标签 `v*`（例如 `git tag v0.1.0 && git push origin v0.1.0`）时，GitHub Actions 会分别在原生 `amd64` 与 `arm64` Runner 上并行构建并发布多架构镜像到 `ghcr.io/<owner>/<repo>`（本仓库为 `ghcr.io/cameflows/paledove-pve`）。
+  - 正式版本标签（如 `v0.1.0`）会自动生成 `:v0.1.0`、`:0.1.0`、`:0.1` 与 `:latest`。
+  - 预发布标签（如 `v0.1.0-rc.1`）仅生成 `:v0.1.0-rc.1` 与 `:0.1.0-rc.1`，不会覆盖 `:latest`。
+  - 普通代码提交推送到 `main` 分支不会自动触发 Docker 构建，避免无意义消耗构建时长；`agent-v*` 标签仍仅触发 Agent 发布工作流。
+- **手动触发**：可在 GitHub 仓库的 **Actions → Docker Image Build and Publish → Run workflow** 中手动指定标签并选择是否更新 `:latest`。
+- **拉取权限**：公开仓库的 GHCR 包在首次发布后，需在 GitHub Packages 页面将其可见性设为 Public（或使用 PAT 登录 `ghcr.io` 后拉取）。
 
 ## 首次部署
 
@@ -15,11 +26,13 @@ cp .env.example .env
 # 编辑 .env，配置外部 DATABASE_URL / REDIS_URL、APP_SECRET、PANEL_URL 与管理员信息
 # APP_SECRET 可通过 openssl rand -hex 32 生成，升级必须保留原值
 
-# 开发者自行创建并上传 client.crt / client.key，见 server/certs/incus/README.md
-mkdir -p server/certs/incus
+# 开发者自行创建并上传 client.crt / client.key（如需 Caddy mTLS 建站反代）
+mkdir -p server/certs/panel
 
-# 构建并启动；自动迁移数据库，仅在没有管理员时初始化管理员
-docker compose up -d --build panel
+# 拉取预构建镜像并启动；自动迁移数据库，仅在没有管理员时初始化管理员
+docker compose pull panel
+docker compose up -d panel
+# 如需改为本地源码构建，可执行：docker compose up -d --build panel
 docker compose ps
 docker compose logs --tail=100 -f panel
 ```
@@ -81,8 +94,9 @@ Agent 默认通过 `AGENT_RELEASE_REPOSITORY=owner/repo` 从本项目的 GitHub 
 默认每次启动先执行 `paledove-server migrate`（兼容 `_prisma_migrations` 表），迁移失败时不启动面板。已执行过的迁移不会重复应用。多进程部署时，可统一迁移一次，然后把各应用进程的 `DB_MIGRATE=false`。
 
 ```bash
-git pull
-docker compose build --pull panel
+# 拉取最新预构建镜像（或在 .env 修改 PALEDOVE_IMAGE 为目标版本）
+docker compose pull panel
+# 如使用本地源码构建：git pull && docker compose build --pull panel
 # 先停止旧版本，再迁移，避免旧进程在迁移期间继续处理任务
 docker compose stop panel
 docker compose run --rm panel migrate

@@ -758,18 +758,22 @@ pub struct PageQuery {
     pub page_size: i64,
 }
 
-fn default_page() -> i64 {
+pub fn default_page() -> i64 {
     1
 }
-fn default_page_size() -> i64 {
+pub fn default_page_size() -> i64 {
     20
+}
+
+pub fn normalize_page(page: i64, page_size: i64) -> (i64, i64, i64) {
+    let page = page.max(1);
+    let page_size = page_size.clamp(1, 500);
+    let offset = (page - 1) * page_size;
+    (page, page_size, offset)
 }
 
 impl PageQuery {
     pub fn normalized(&self) -> (i64, i64, i64) {
-        let page = self.page.max(1);
-        let page_size = self.page_size.clamp(1, 500);
-        let offset = (page - 1) * page_size;
-        (page, page_size, offset)
+        normalize_page(self.page, self.page_size)
     }
 }

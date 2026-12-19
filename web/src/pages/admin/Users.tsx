@@ -8,7 +8,7 @@ import { Button, LinkButton } from '@/components/ui/button';
 import { useConfirm } from '@/components/ui/confirm';
 import { Input } from '@/components/ui/input';
 import { DropdownMenu } from '@/components/ui/menu';
-import { Badge, Card, Empty, Tag } from '@/components/ui/misc';
+import { Badge, Card, Empty, ErrorState, Tag } from '@/components/ui/misc';
 import { Select } from '@/components/ui/select';
 import { DataTable, Pagination } from '@/components/ui/table';
 import { useT } from '@/i18n';
@@ -109,6 +109,9 @@ export default function AdminUsers() {
             ]}
           />
         </Toolbar>
+        {list.error ? (
+          <ErrorState error={list.error} onRetry={() => list.refetch()} />
+        ) : (
         <DataTable
           rows={list.data?.items}
           loading={list.isLoading}
@@ -226,6 +229,7 @@ export default function AdminUsers() {
             },
           ]}
         />
+        )}
         {list.data && <Pagination page={page} pageSize={20} total={list.data.total} onChange={(value) => setParams((prev) => {
           const next = new URLSearchParams(prev);
           if (value > 1) next.set('page', String(value));

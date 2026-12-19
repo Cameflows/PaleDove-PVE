@@ -15,8 +15,9 @@ use crate::db_params;
 use crate::error::AppError;
 use crate::i18n::t;
 use crate::middleware::{
-    append_set_cookie, create_session, destroy_user_session, destroy_user_sessions,
-    list_user_sessions, log_activity, AdminUser, Impersonator, PageQuery, ReqCtx,
+    append_set_cookie, create_session, default_page, default_page_size, destroy_user_session,
+    destroy_user_sessions, list_user_sessions, log_activity, normalize_page, AdminUser,
+    Impersonator, ReqCtx,
 };
 use crate::services::models::{
     change_balance_tx, find_user_by_id, PasskeyRow, UserRow,
@@ -144,10 +145,15 @@ async fn verify_email(
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ListUsersQuery {
-    #[serde(flatten)]
-    page: PageQuery,
+    #[serde(default = "default_page")]
+    page: i64,
+    #[serde(default = "default_page_size")]
+    page_size: i64,
+    #[serde(default)]
     q: Option<String>,
+    #[serde(default)]
     role: Option<String>,
+    #[serde(default)]
     status: Option<String>,
 }
 
@@ -156,7 +162,7 @@ async fn list_users(
     AdminUser(_): AdminUser,
     Query(q): Query<ListUsersQuery>,
 ) -> Result<Json<Value>, AppError> {
-    let (page, page_size, offset) = q.page.normalized();
+    let (page, page_size, offset) = normalize_page(q.page, q.page_size);
     let mut conds: Vec<String> = Vec::new();
     let mut params: Vec<Param> = Vec::new();
 

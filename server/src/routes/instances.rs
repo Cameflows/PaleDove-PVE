@@ -17,7 +17,8 @@ use crate::db_params;
 use crate::error::AppError;
 use crate::i18n::{t, t_vars};
 use crate::middleware::{
-    check_rate_limit, log_activity, AdminUser, ConsoleUser, PageQuery, ReqCtx,
+    check_rate_limit, default_page, default_page_size, log_activity, normalize_page, AdminUser,
+    ConsoleUser, ReqCtx,
 };
 use crate::pve::types::PveVncTicket;
 use crate::routes::store::list_enabled_images;
@@ -563,8 +564,10 @@ async fn list_user_snapshots(
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct TasksQuery {
-    #[serde(flatten)]
-    pg: PageQuery,
+    #[serde(default = "default_page")]
+    page: i64,
+    #[serde(default = "default_page_size")]
+    page_size: i64,
     #[serde(default)]
     status: Option<String>,
     #[serde(default)]
@@ -578,7 +581,7 @@ async fn list_user_tasks(
     ConsoleUser(user): ConsoleUser,
     Query(q): Query<TasksQuery>,
 ) -> Result<Json<Value>, AppError> {
-    let (page, page_size, offset) = q.pg.normalized();
+    let (page, page_size, offset) = normalize_page(q.page, q.page_size);
     let mut params: Vec<Param> = vec![Param::from(user.id)];
     let mut conds = vec![r#"i."userId" = $1"#.to_string()];
     if let Some(s) = q.status.as_deref().filter(|s| !s.is_empty()) {

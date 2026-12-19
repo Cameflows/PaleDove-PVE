@@ -172,3 +172,9 @@ Additive changes are safe to apply. Get the user's explicit consent before any m
 
 - The dev database may contain a real host (node 「11」).
 - Don't run write operations, token-issuing actions or test saves against real nodes. Use `mock://` nodes for experiments and clean up the test data you create.
+
+**Git push & Docker image release**
+
+- Before every `git push` (whenever the user asks to push), **always ask the user first** whether they want to build/publish a new Docker image version.
+- If **no**: push only the branch commits (`git push origin main`), without creating a `v*` tag.
+- If **yes**: confirm the target `v*` tag (e.g. `v0.1.0`), push the branch, then create and push that `v*` tag (`git tag vX.Y.Z && git push origin vX.Y.Z`) to trigger `.github/workflows/docker-publish.yml` (multi-arch `linux/amd64` + `linux/arm64` build to `ghcr.io/cameflows/paledove-pve`). Do not bump Agent release tags (`agent-v*`) unless explicitly asked.

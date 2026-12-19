@@ -1,12 +1,13 @@
 # 只部署面板，连接项目根目录 .env 中配置的外部 PostgreSQL 与 Redis。
 # 需要 Docker Compose 2.30+（env_file raw 格式，保留密码中的 $ 等字符）。
+# 默认拉取 GitHub Actions 构建的多架构预构建镜像（linux/amd64、linux/arm64）；
+# 可在 .env 中设置 PALEDOVE_IMAGE 指定版本，如需本地源码构建请执行：docker compose up -d --build panel
 services:
   panel:
+    image: ${PALEDOVE_IMAGE:-ghcr.io/cameflows/paledove-pve:latest}
     build:
       context: .
       target: runtime
-    image: paledove:local
-    pull_policy: build
     init: true
     restart: unless-stopped
     stop_grace_period: 60s

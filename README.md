@@ -170,7 +170,7 @@ pnpm dev
 | 缓存与队列 | 可从容器访问的 Redis 6+ |
 | 对外访问 | 域名与 HTTPS 反向代理，宿主机和支付网关可访问面板 |
 
-Compose 从源码构建 `paledove:local`，只部署面板容器，连接你已有的 PostgreSQL 与 Redis。
+Compose 默认拉取 GitHub Actions 自动构建的多架构镜像 `ghcr.io/cameflows/paledove-pve:latest`（支持 `linux/amd64` / `linux/arm64`，推送 `v*` 版本标签或手动触发 [Docker Image Build and Publish](.github/workflows/docker-publish.yml) 自动发布），只部署面板容器，连接你已有的 PostgreSQL 与 Redis。可通过 `.env` 中的 `PALEDOVE_IMAGE` 指定版本；如需本地源码构建请加 `--build`。
 
 ### 首次启动
 
@@ -179,7 +179,9 @@ Compose 从源码构建 `paledove:local`，只部署面板容器，连接你已�
 ```bash
 cp .env.example .env
 # 编辑 .env，填写外部数据库、Redis、APP_SECRET、PANEL_URL 和管理员信息
-docker compose up -d --build panel
+docker compose pull panel
+docker compose up -d panel
+# 如需本地源码构建：docker compose up -d --build panel
 docker compose ps
 docker compose logs --tail=100 -f panel
 ```
@@ -306,6 +308,7 @@ AGENT_RELEASE_TOKEN=
 | `RUN_API` / `RUN_WORKER` | 是否启用 HTTP API / 后台 Worker |
 | `LOG_FORMAT` / `LOG_LEVEL` / `LOG_REQUESTS` | `pretty` 或 `json`、日志级别、请求日志开关 |
 | `SEED_DEMO` | 初始化模拟节点、套餐和用户，生产设为 `false` |
+| `PALEDOVE_IMAGE` | Docker 镜像地址与标签，默认 `ghcr.io/cameflows/paledove-pve:latest` |
 | `PANEL_BIND` / `PANEL_PORT` | Compose 宿主机绑定地址与端口，默认 `127.0.0.1:3000` |
 
 ## 技术栈与项目结构
