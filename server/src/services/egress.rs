@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
 use chrono::{TimeZone, Utc};
@@ -6,6 +6,7 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use crate::db::Db;
 use crate::db_params;
 use crate::error::AppError;
 use crate::i18n::t;
@@ -46,11 +47,37 @@ pub struct ProxyConfig {
     pub password: String,
 }
 
+/// 系统内置支持的服务图标键（与前端 EgressServiceIcon 保持一致）
+pub const BUILTIN_EGRESS_SERVICES: &[&str] = &[
+    "claude",
+    "gemini",
+    "google-play",
+    "google-search",
+    "openai",
+    "youtube",
+    "netflix",
+    "disney",
+    "tiktok",
+    "spotify",
+    "copilot",
+    "xai",
+    "apple",
+    "bahamut",
+    "dazn",
+    "steam",
+];
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EgressInput {
     pub name: String,
     pub r#type: String,
+    #[serde(default)]
+    pub country: Option<String>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub services: Vec<String>,
     #[serde(default = "default_true")]
     pub enabled: bool,
     #[serde(default)]
@@ -61,6 +88,96 @@ pub struct EgressInput {
 }
 
 fn default_true() -> bool { true }
+
+fn normalize_country(raw: Option<&str>) -> Result<Option<String>, AppError> {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let upper = s.to_ascii_uppercase();
+    if upper.len() != 2 || !upper.bytes().all(|b| b.is_ascii_uppercase()) {
+        return Err(AppError::bad_request(t("err.badRequest")));
+    }
+    Ok(Some(upper))
+}
+
+fn normalize_tags(raw: &[String]) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for item in raw {
+        let s: String = item.trim().chars().take(24).collect();
+        if s.is_empty() || !seen.insert(s.clone()) {
+            continue;
+        }
+        out.push(s);
+        if out.len() >= 8 {
+            break;
+        }
+    }
+    out
+}
+
+fn normalize_services(raw: &[String]) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for item in raw {
+        let key = item.trim().to_ascii_lowercase();
+        if BUILTIN_EGRESS_SERVICES.contains(&key.as_str()) && seen.insert(key.clone()) {
+            out.push(key);
+            if out.len() >= 24 {
+                break;
+            }
+        }
+    }
+    out
+}
+
+pub fn egress_string_list(v: Option<&Value>) -> Vec<String> {
+    v.and_then(|x| x.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|i| i.as_str().map(str::trim))
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// 面向订购页展示的公开出口信息（严禁包含任何密钥、账号密码或代理端点）
+pub fn to_public_egress(e: &NodeEgressRow) -> Value {
+    json!({
+        "id": e.id,
+        "name": e.name,
+        "country": e.country,
+        "tags": egress_string_list(e.tags.as_ref()),
+        "services": egress_string_list(e.services.as_ref()),
+        "remark": e.remark,
+    })
+}
+
+/// 批量加载一组宿主机下已启用的智能分流出口
+pub async fn enabled_egresses_by_node(
+    db: &Db,
+    node_ids: &HashSet<i32>,
+) -> Result<HashMap<i32, Vec<NodeEgressRow>>, AppError> {
+    let mut out: HashMap<i32, Vec<NodeEgressRow>> = HashMap::new();
+    if node_ids.is_empty() {
+        return Ok(out);
+    }
+    let rows = db
+        .query_all(
+            r#"SELECT * FROM "NodeEgress" WHERE "enabled" = true ORDER BY "sortOrder" ASC, "id" ASC"#,
+            db_params![],
+        )
+        .await?;
+    for r in rows {
+        let e = NodeEgressRow::from_row(&r);
+        if node_ids.contains(&e.node_id) {
+            out.entry(e.node_id).or_default().push(e);
+        }
+    }
+    Ok(out)
+}
 
 fn valid_wg_key(v: &str) -> bool {
     static RE: OnceLock<Regex> = OnceLock::new();
@@ -367,6 +484,9 @@ pub async fn admin_node_egress(state: &AppState, node: &NodeRow) -> Result<Value
             "id": e.id,
             "name": e.name,
             "type": e.r#type,
+            "country": e.country,
+            "tags": egress_string_list(e.tags.as_ref()),
+            "services": egress_string_list(e.services.as_ref()),
             "enabled": e.enabled,
             "sortOrder": e.sort_order,
             "remark": e.remark,
@@ -397,6 +517,9 @@ pub async fn create_egress(
     input: EgressInput,
 ) -> Result<NodeEgressRow, AppError> {
     let cfg = build_config_json(&input, None, None)?;
+    let country = normalize_country(input.country.as_deref())?;
+    let tags = json!(normalize_tags(&input.tags));
+    let services = json!(normalize_services(&input.services));
     let enc = state
         .crypto
         .encrypt(&serde_json::to_string(&cfg).map_err(AppError::internal)?)
@@ -405,13 +528,16 @@ pub async fn create_egress(
     let row = state
         .db
         .query_one(
-            r#"INSERT INTO "NodeEgress" ("nodeId", "name", "type", "enabled", "sortOrder", "remark", "configEnc", "createdAt", "updatedAt")
-               VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+            r#"INSERT INTO "NodeEgress" ("nodeId", "name", "type", "country", "tags", "services", "enabled", "sortOrder", "remark", "configEnc", "createdAt", "updatedAt")
+               VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
                RETURNING *"#,
             db_params![
                 node.id,
                 input.name.trim().to_string(),
                 input.r#type,
+                country,
+                tags,
+                services,
                 input.enabled,
                 input.sort_order,
                 input.remark.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
@@ -442,6 +568,9 @@ pub async fn update_egress(
     let existing = NodeEgressRow::from_row(&existing);
     let prev_cfg = read_config(state, &existing)?;
     let cfg = build_config_json(&input, Some(&prev_cfg), Some(&existing.r#type))?;
+    let country = normalize_country(input.country.as_deref())?;
+    let tags = json!(normalize_tags(&input.tags));
+    let services = json!(normalize_services(&input.services));
     let enc = state
         .crypto
         .encrypt(&serde_json::to_string(&cfg).map_err(AppError::internal)?)
@@ -451,12 +580,16 @@ pub async fn update_egress(
         .db
         .query_one(
             r#"UPDATE "NodeEgress"
-               SET "name" = $1, "type" = $2, "enabled" = $3, "sortOrder" = $4, "remark" = $5, "configEnc" = $6, "updatedAt" = $7
-               WHERE "id" = $8
+               SET "name" = $1, "type" = $2, "country" = $3, "tags" = $4, "services" = $5,
+                   "enabled" = $6, "sortOrder" = $7, "remark" = $8, "configEnc" = $9, "updatedAt" = $10
+               WHERE "id" = $11
                RETURNING *"#,
             db_params![
                 input.name.trim().to_string(),
                 input.r#type,
+                country,
+                tags,
+                services,
                 input.enabled,
                 input.sort_order,
                 input.remark.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
@@ -599,6 +732,9 @@ pub async fn instance_egress(
                 "id": e.id,
                 "name": e.name,
                 "type": e.r#type,
+                "country": e.country,
+                "tags": egress_string_list(e.tags.as_ref()),
+                "services": egress_string_list(e.services.as_ref()),
                 "remark": e.remark,
                 "ok": ok,
             })

@@ -1,10 +1,11 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { Circle, CircleCheck, Dices, FileText, Info, Link2, ShoppingCart, Wallet } from 'lucide-react';
+import { ChevronRight, Circle, CircleCheck, Dices, FileText, Info, Link2, ShoppingCart, Wallet } from 'lucide-react';
 import { useEffect, useMemo, useState, type ReactNode } from 'react';
 import { Link, useNavigate, useSearchParams } from 'react-router';
-import { BILLING_CYCLES, isNatType, isVmType, scaleTraffic, type AffSummaryDTO, type BillingCycle, type CouponQuoteDTO, type ImageDTO, type InvoiceDTO, type NightOfferDTO, type NodeStatus, type PlanDTO, type ProductDTO } from '../../shared/index';
+import { BILLING_CYCLES, isNatType, isVmType, scaleTraffic, type AffSummaryDTO, type BillingCycle, type CouponQuoteDTO, type ImageDTO, type InvoiceDTO, type NightOfferDTO, type NodeStatus, type PlanDTO, type ProductDTO, type PublicEgressDTO } from '../../shared/index';
 import { CountryFlag, useCountryArea, useCountryName } from '@/components/country';
 import { CouponInput } from '@/components/CouponInput';
+import { EgressDetailModal, EgressRoutingIcon } from '@/components/egress-meta';
 import { ProductNodeTestButton } from '@/components/ping/NodeTestButton';
 import { SwitchRulesButton } from '@/pages/instance/SwitchNode';
 import { PageHeader } from '@/components/page';
@@ -71,6 +72,8 @@ interface SaleNode {
   imageIds: number[] | null;
   /** 这台宿主机现在能开通的套餐 */
   plans: number[];
+  /** 这台宿主机已启用的智能分流出口（公开展示字段） */
+  egresses?: PublicEgressDTO[];
 }
 
 /** 选择节点：分别显示离线与缺货状态。 */
@@ -321,6 +324,7 @@ export default function Store() {
   const showKeys = showKeysRaw || !!savedKeys?.length;
   const [error, setError] = useState<string | null>(null);
   const [coupon, setCoupon] = useState<CouponQuoteDTO | null>(null);
+  const [egressOpen, setEgressOpen] = useState(false);
 
   const allPlans = useMemo(() => plans.data ?? [], [plans.data]);
   // 地区：所有在售套餐覆盖的地区，旗帜取自产品绑定的宿主机
@@ -358,6 +362,12 @@ export default function Store() {
   const usable = (images.data ?? []).filter((i) => (plan && isVmType(plan.type) ? i.forVm : i.forContainer) && (allowedImages === null || allowedImages.includes(i.id)));
   const image = usable.find((i) => i.id === imageId) ?? null;
   const nodeUnavailable = useMemo(() => (node ? new Set(productPlans.filter((p) => !node.plans.includes(p.id)).map((p) => p.id)) : undefined), [node, productPlans]);
+  // 当前选中产品/宿主机可用的智能分流出口：优先取已选节点的实时出口，节点加载前先用产品地区聚合列表
+  const activeEgresses = useMemo<PublicEgressDTO[]>(() => {
+    if (node?.egresses) return node.egresses;
+    if (product && region) return product.regionEgress?.[region] ?? [];
+    return [];
+  }, [node, product, region]);
 
   // 首次加载：按地址栏 ?plan=&cycle=、?product= 或第一个地区初始化
   useEffect(() => {
@@ -497,29 +507,58 @@ export default function Store() {
             <Section title={t('store.step.product')} extra={product && region ? <ProductNodeTestButton productId={product.id} region={region} productName={product.name} /> : undefined}>
               {/* 手机端一行一个产品，宽屏最多一行四个 */}
               <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 xl:grid-cols-3" role="radiogroup" aria-label={t('store.step.product')}>
-                {regionProducts.map((p) => (
-                  <Choice key={p.id} checked={productId === p.id} onClick={() => setProductId(p.id)} className="px-3.5 py-3">
-                    <span className="flex min-w-0 items-center gap-3 pr-5">
-                      <FlagTile code={(region && p.regionCountry[region]) || regionCountry} className="h-6 w-9 rounded" />
-                      <span className={cn('truncate text-[15px] leading-6', productId === p.id ? 'font-semibold text-fg' : 'font-medium text-fg-2')}>{p.name}</span>
-                    </span>
-                    <span className="mt-2.5 flex flex-wrap gap-1.5">
-                      {networkTags(
-                        p,
-                        allPlans.filter((x) => x.productId === p.id && !!region && x.regions.includes(region)),
-                        t,
-                      ).map((tag) => (
-                        <Tag key={tag}>{tag}</Tag>
-                      ))}
-                      {p.tags.map((tag) => (
-                        <Tag key={tag} tone="primary">
-                          {tag}
-                        </Tag>
-                      ))}
-                    </span>
-                  </Choice>
-                ))}
+                {regionProducts.map((p) => {
+                  const hasEgress = !!(region && p.regionEgress?.[region]?.length);
+                  return (
+                    <Choice key={p.id} checked={productId === p.id} onClick={() => setProductId(p.id)} className="px-3.5 py-3">
+                      <span className="flex min-w-0 items-center gap-3 pr-5">
+                        <FlagTile code={(region && p.regionCountry[region]) || regionCountry} className="h-6 w-9 rounded" />
+                        <span className={cn('truncate text-[15px] leading-6', productId === p.id ? 'font-semibold text-fg' : 'font-medium text-fg-2')}>{p.name}</span>
+                      </span>
+                      <span className="mt-2.5 flex flex-wrap items-center gap-1.5">
+                        {hasEgress && (
+                          <Tooltip content={t('egress.title')}>
+                            <span className="inline-flex size-5 items-center justify-center rounded border border-success/30 bg-success-soft/70">
+                              <EgressRoutingIcon className="size-3.5" />
+                            </span>
+                          </Tooltip>
+                        )}
+                        {networkTags(
+                          p,
+                          allPlans.filter((x) => x.productId === p.id && !!region && x.regions.includes(region)),
+                          t,
+                        ).map((tag) => (
+                          <Tag key={tag}>{tag}</Tag>
+                        ))}
+                        {p.tags.map((tag) => (
+                          <Tag key={tag} tone="primary">
+                            {tag}
+                          </Tag>
+                        ))}
+                      </span>
+                    </Choice>
+                  );
+                })}
               </div>
+              {activeEgresses.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setEgressOpen(true)}
+                  className="mt-2.5 flex w-full flex-wrap items-center justify-between gap-2 rounded-lg border border-line bg-surface px-3.5 py-2.5 text-left transition-colors hover:border-line-strong hover:bg-surface-2/70"
+                >
+                  <span className="flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-1 text-[13px]">
+                    <span className="inline-flex items-center gap-1.5 font-semibold text-fg">
+                      <EgressRoutingIcon />
+                      {t('egress.title')}
+                    </span>
+                    <span className="text-fg-3">{t('egress.store.bannerDesc')}</span>
+                  </span>
+                  <span className="inline-flex shrink-0 items-center gap-1 text-[13px] font-medium text-success-text">
+                    {t('egress.store.viewDetails')}
+                    <ChevronRight className="size-4" />
+                  </span>
+                </button>
+              )}
               {product?.description && (
                 <div className="mt-2.5 flex gap-2 rounded-lg border border-line bg-surface px-3 py-2.5 text-[13px] leading-relaxed text-fg-2">
                   <Info className="mt-0.5 size-4 shrink-0 text-fg-3" />
@@ -695,6 +734,7 @@ export default function Store() {
           </Card>
         </div>
       )}
+      <EgressDetailModal open={egressOpen} onOpenChange={setEgressOpen} egresses={activeEgresses} />
     </div>
   );
 }

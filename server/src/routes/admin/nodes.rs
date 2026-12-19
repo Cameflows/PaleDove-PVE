@@ -1159,6 +1159,7 @@ async fn put_egress_enabled(
         .await?;
     let node = NodeRow::from_row(&updated);
     bump_egress_version(&st.kv, id).await;
+    st.kv.invalidate_cache(&["catalog"]).await;
     log_activity(
         &st,
         Some(&ctx.0.ip),
@@ -1179,6 +1180,7 @@ async fn post_egress(
 ) -> Result<Json<Value>, AppError> {
     let node = load_node(&st, id).await?;
     let row = create_egress(&st, &node, body).await?;
+    st.kv.invalidate_cache(&["catalog"]).await;
     log_activity(
         &st,
         Some(&ctx.0.ip),
@@ -1199,6 +1201,7 @@ async fn put_egress_item(
 ) -> Result<Json<Value>, AppError> {
     let node = load_node(&st, id).await?;
     let row = update_egress(&st, &node, eid, body).await?;
+    st.kv.invalidate_cache(&["catalog"]).await;
     log_activity(
         &st,
         Some(&ctx.0.ip),
@@ -1218,6 +1221,7 @@ async fn delete_egress_item(
 ) -> Result<Json<Value>, AppError> {
     let node = load_node(&st, id).await?;
     delete_egress(&st, &node, eid).await?;
+    st.kv.invalidate_cache(&["catalog"]).await;
     log_activity(
         &st,
         Some(&ctx.0.ip),

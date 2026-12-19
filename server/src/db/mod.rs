@@ -565,6 +565,9 @@ impl Db {
         self.ensure_sqlite_column("Instance", "resourceProtection", "TEXT").await?;
         self.ensure_sqlite_column("Instance", "protectionState", "TEXT").await?;
         self.ensure_sqlite_column("Instance", "protectionRuntime", "TEXT").await?;
+        self.ensure_sqlite_column("NodeEgress", "country", "TEXT").await?;
+        self.ensure_sqlite_column("NodeEgress", "tags", "TEXT").await?;
+        self.ensure_sqlite_column("NodeEgress", "services", "TEXT").await?;
         self.ensure_sqlite_column("Volume", "slot", "TEXT").await?;
         let _ = sqlx::query(r#"CREATE UNIQUE INDEX IF NOT EXISTS "Instance_nodeId_vmid_key" ON "Instance"("nodeId", "vmid")"#)
             .execute(pool)

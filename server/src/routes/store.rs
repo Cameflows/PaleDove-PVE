@@ -19,6 +19,7 @@ use crate::middleware::{
 use crate::services::aff::{aff_logs, aff_summary, withdraw_aff};
 use crate::services::billing::{redeem_code, PurchaseInput};
 use crate::services::coupons::{quote_coupon_db, CouponTarget};
+use crate::services::egress::{enabled_egresses_by_node, to_public_egress};
 use crate::services::invoices::{
     create_purchase_invoice, expire_overdue_invoices_db, invoice_to_json,
 };
@@ -32,7 +33,7 @@ use crate::services::serializers::{
     to_activity, to_announcement, to_balance_log, to_image, to_order, to_plan, to_product, to_task,
 };
 use crate::shared::{
-    iso, money_str, validate_hostname, validate_instance_password, validate_ssh_keys,
+    is_nat_type, iso, money_str, validate_hostname, validate_instance_password, validate_ssh_keys,
     BILLING_CYCLES,
 };
 use crate::state::AppState;
@@ -218,11 +219,47 @@ pub async fn list_sale_products(state: &AppState) -> Result<Vec<Value>, AppError
                 .push(n.clone());
         }
     }
+    let egress_node_ids: HashSet<i32> = all_nodes
+        .values()
+        .filter(|n| n.enabled && n.egress_enabled)
+        .map(|n| n.id)
+        .collect();
+    let egress_by_node = enabled_egresses_by_node(&state.db, &egress_node_ids).await?;
     let out: Vec<Value> = prods
         .iter()
         .map(|p| {
             let ns = prod_nodes.get(&p.id).map(Vec::as_slice).unwrap_or(&[]);
-            to_product(p, ns)
+            let mut dto = to_product(p, ns);
+            if let Some(obj) = dto.as_object_mut() {
+                let mut by_region: serde_json::Map<String, Value> = serde_json::Map::new();
+                if is_nat_type(&p.r#type) {
+                    let mut seen_per_region: HashMap<String, HashSet<(Option<String>, String)>> =
+                        HashMap::new();
+                    let mut lists: HashMap<String, Vec<Value>> = HashMap::new();
+                    for n in ns {
+                        if !n.enabled || !n.egress_enabled {
+                            continue;
+                        }
+                        if let Some(items) = egress_by_node.get(&n.id) {
+                            let seen = seen_per_region.entry(n.region.clone()).or_default();
+                            let list = lists.entry(n.region.clone()).or_default();
+                            for e in items {
+                                let key = (e.country.clone(), e.name.clone());
+                                if seen.insert(key) {
+                                    list.push(to_public_egress(e));
+                                }
+                            }
+                        }
+                    }
+                    for (reg, list) in lists {
+                        if !list.is_empty() {
+                            by_region.insert(reg, Value::Array(list));
+                        }
+                    }
+                }
+                obj.insert("regionEgress".into(), Value::Object(by_region));
+            }
+            dto
         })
         .collect();
     state.kv.cache_set_json("catalog", "sale-products", 15, &out).await;

@@ -97,6 +97,17 @@ pub async fn sale_nodes(
         .map(|r| (r.i32("id"), r.str("arch")))
         .collect();
     let loads = node_loads(&state.db, nodes).await?;
+    let egress_node_ids: std::collections::HashSet<i32> = if is_nat_type(&product.r#type) {
+        loads
+            .iter()
+            .filter(|l| l.node.egress_enabled)
+            .map(|l| l.node.id)
+            .collect()
+    } else {
+        std::collections::HashSet::new()
+    };
+    let egress_by_node =
+        crate::services::egress::enabled_egresses_by_node(&state.db, &egress_node_ids).await?;
 
     Ok(loads
         .into_iter()
@@ -129,6 +140,15 @@ pub async fn sale_nodes(
                 })
                 .map(|p| p.id)
                 .collect();
+            let egresses: Vec<Value> = egress_by_node
+                .get(&n.id)
+                .map(|items| {
+                    items
+                        .iter()
+                        .map(crate::services::egress::to_public_egress)
+                        .collect()
+                })
+                .unwrap_or_default();
             json!({
                 "id": n.id,
                 "name": n.name,
@@ -136,6 +156,7 @@ pub async fn sale_nodes(
                 "trafficMultiplier": opt.traffic_multiplier,
                 "imageIds": image_ids,
                 "plans": avail_plans,
+                "egresses": egresses,
             })
         })
         .collect())

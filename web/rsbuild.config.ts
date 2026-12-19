@@ -50,6 +50,10 @@ export default defineConfig({
   resolve: {
     alias: { '@': './src' },
   },
+  dev: {
+    // 禁用懒编译：路由悬停/空闲预加载并发触发动态分块重算时，Rsbuild v2 默认懒编译会导致 __webpack_require__ 报 undefined.call
+    lazyCompilation: false,
+  },
   server: {
     // 明确监听 IPv4 回环地址；默认的 localhost 在部分系统上只绑定 ::1，127.0.0.1 无法访问
     host: '127.0.0.1',

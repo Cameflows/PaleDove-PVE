@@ -1,9 +1,11 @@
-// 宿主机「智能分流」：开关、出口列表（WireGuard / SOCKS5 / HTTP）与 Agent 执行情况。
+// 宿主机「智能分流」：开关、出口列表（WireGuard / SOCKS5 / HTTP）、展示标签/地区/服务图标与 Agent 执行情况。
 // 保存后配置版本递增，宿主机 Agent 在下一次心跳（约 10 秒）拉取并应用；私钥与密码只下发给宿主机 Agent。
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { FileInput, Pencil, Plus, Route, Trash2 } from 'lucide-react';
+import { Check, FileInput, Pencil, Plus, Route, Trash2, X } from 'lucide-react';
 import { useState } from 'react';
 import { EGRESS_TYPES, type AdminEgressDTO, type AdminNodeEgressDTO, type EgressType, type NodeDTO } from '../../../shared/index';
+import { CountryFlag, CountrySelect, useCountryName } from '@/components/country';
+import { EGRESS_SERVICES, EGRESS_TAG_PRESETS, EgressTagBadge, getEgressService } from '@/components/egress-meta';
 import { Button } from '@/components/ui/button';
 import { useConfirm } from '@/components/ui/confirm';
 import { Modal } from '@/components/ui/dialog';
@@ -16,9 +18,14 @@ import { cn } from '@/lib/cn';
 import { formatBytes, formatDate, fromNow } from '@/lib/format';
 import { toast } from '@/lib/toast';
 
+const QUICK_AI_SERVICES = ['claude', 'gemini', 'google-play', 'google-search', 'openai', 'youtube'] as const;
+
 interface EgressForm {
   name: string;
   type: EgressType;
+  country: string;
+  tags: string[];
+  services: string[];
   enabled: boolean;
   sortOrder: string;
   remark: string;
@@ -29,6 +36,9 @@ interface EgressForm {
 const toForm = (e?: AdminEgressDTO): EgressForm => ({
   name: e?.name ?? '',
   type: e?.type ?? 'WIREGUARD',
+  country: e?.country ?? '',
+  tags: e?.tags ? [...e.tags] : [],
+  services: e?.services ? [...e.services] : [],
   enabled: e?.enabled ?? true,
   sortOrder: String(e?.sortOrder ?? 0),
   remark: e?.remark ?? '',
@@ -83,6 +93,7 @@ function EgressDialog({ nodeId, egress, onClose }: { nodeId: number; egress: Adm
   const { t } = useI18n();
   const qc = useQueryClient();
   const [f, setF] = useState(() => toForm(egress ?? undefined));
+  const [customTag, setCustomTag] = useState('');
   const [importing, setImporting] = useState(false);
   const [conf, setConf] = useState('');
   const [error, setError] = useState<string | null>(null);
@@ -93,6 +104,9 @@ function EgressDialog({ nodeId, egress, onClose }: { nodeId: number; egress: Adm
       const body = {
         name: f.name.trim(),
         type: f.type,
+        country: f.country.trim() || null,
+        tags: f.tags,
+        services: f.services,
         enabled: f.enabled,
         sortOrder: Number(f.sortOrder) || 0,
         remark: f.remark.trim() || null,
@@ -104,6 +118,7 @@ function EgressDialog({ nodeId, egress, onClose }: { nodeId: number; egress: Adm
     },
     onSuccess: (d) => {
       qc.setQueryData(['node-egress', nodeId], d);
+      void qc.invalidateQueries({ queryKey: ['store-products'] });
       toast.success(t('egress.saved'), t('egress.savedDesc'));
       onClose();
     },
@@ -112,6 +127,36 @@ function EgressDialog({ nodeId, egress, onClose }: { nodeId: number; egress: Adm
   const wg = (k: keyof EgressForm['wg']) => (e: React.ChangeEvent<HTMLInputElement>) => setF({ ...f, wg: { ...f.wg, [k]: e.target.value } });
   const px = (k: keyof EgressForm['proxy']) => (e: React.ChangeEvent<HTMLInputElement>) => setF({ ...f, proxy: { ...f.proxy, [k]: e.target.value } });
   const keepHint = (has: boolean | undefined) => (sameType && has ? t('egress.keepSecret') : undefined);
+
+  const toggleTag = (tag: string) => {
+    setF((prev) => {
+      if (prev.tags.includes(tag)) return { ...prev, tags: prev.tags.filter((x) => x !== tag) };
+      if (prev.tags.length >= 8) return prev;
+      return { ...prev, tags: [...prev.tags, tag] };
+    });
+  };
+
+  const addCustomTag = () => {
+    const val = customTag.trim().slice(0, 24);
+    if (!val) return;
+    setF((prev) => {
+      if (prev.tags.includes(val) || prev.tags.length >= 8) return prev;
+      return { ...prev, tags: [...prev.tags, val] };
+    });
+    setCustomTag('');
+  };
+
+  const toggleService = (serviceId: string) => {
+    setF((prev) => ({
+      ...prev,
+      services: prev.services.includes(serviceId)
+        ? prev.services.filter((x) => x !== serviceId)
+        : [...prev.services, serviceId],
+    }));
+  };
+
+  const customTags = f.tags.filter((tag) => !(EGRESS_TAG_PRESETS as readonly string[]).includes(tag));
+
   return (
     <Modal
       open
@@ -139,6 +184,134 @@ function EgressDialog({ nodeId, egress, onClose }: { nodeId: number; egress: Adm
               onChange={(type) => setF({ ...f, type })}
               options={EGRESS_TYPES.map((v) => ({ value: v, label: t(`egress.typeName.${v}`), description: t(`egress.typeDesc.${v}`) }))}
             />
+          </FormField>
+        </div>
+
+        {/* 订购页展示信息：出口地区、属性标签、支持服务（系统自带图标） */}
+        <div className="space-y-3 rounded-lg border border-line bg-surface-2/40 p-3.5">
+          <div className="grid gap-3 sm:grid-cols-[minmax(0,1fr)_8rem]">
+            <FormField label={t('egress.country')} description={t('egress.countryHint')}>
+              <div className="flex items-center gap-1.5">
+                <div className="min-w-0 flex-1">
+                  <CountrySelect value={f.country} onChange={(country) => setF({ ...f, country })} placeholder={t('egress.countryPlaceholder')} />
+                </div>
+                {f.country && (
+                  <Button size="icon" variant="ghost" aria-label={t('egress.clearCountry')} title={t('egress.clearCountry')} onClick={() => setF({ ...f, country: '' })}>
+                    <X />
+                  </Button>
+                )}
+              </div>
+            </FormField>
+            <FormField label={t('common.sortOrder')}>
+              <Input type="number" min={0} value={f.sortOrder} onChange={(e) => setF({ ...f, sortOrder: e.target.value })} />
+            </FormField>
+          </div>
+
+          <FormField label={t('egress.tagsLabel')} description={t('egress.tagsHint')}>
+            <div className="space-y-2">
+              <div className="flex flex-wrap gap-1.5">
+                {EGRESS_TAG_PRESETS.map((tag) => {
+                  const selected = f.tags.includes(tag);
+                  return (
+                    <button
+                      key={tag}
+                      type="button"
+                      onClick={() => toggleTag(tag)}
+                      disabled={!selected && f.tags.length >= 8}
+                      className={cn(
+                        'inline-flex h-7 items-center gap-1 rounded-md border px-2.5 text-xs font-medium transition-colors disabled:opacity-45',
+                        selected
+                          ? 'border-primary bg-primary text-primary-fg'
+                          : 'border-line bg-surface text-fg-2 hover:border-line-strong hover:text-fg',
+                      )}
+                    >
+                      {selected && <Check className="size-3" />}
+                      {tag}
+                    </button>
+                  );
+                })}
+              </div>
+              {customTags.length > 0 && (
+                <div className="flex flex-wrap gap-1.5">
+                  {customTags.map((tag) => (
+                    <span key={tag} className="inline-flex h-7 items-center gap-1 rounded-md border border-primary/40 bg-primary-soft px-2.5 text-xs font-medium text-fg">
+                      {tag}
+                      <button type="button" aria-label={t('common.delete')} className="ml-0.5 text-fg-3 hover:text-fg" onClick={() => toggleTag(tag)}>
+                        <X className="size-3" />
+                      </button>
+                    </span>
+                  ))}
+                </div>
+              )}
+              <div className="flex gap-1.5">
+                <Input
+                  value={customTag}
+                  maxLength={24}
+                  disabled={f.tags.length >= 8}
+                  onChange={(e) => setCustomTag(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      addCustomTag();
+                    }
+                  }}
+                  placeholder={t('egress.customTagPlaceholder')}
+                />
+                <Button size="sm" variant="secondary" disabled={!customTag.trim() || f.tags.length >= 8} onClick={addCustomTag}>
+                  {t('egress.addTag')}
+                </Button>
+              </div>
+            </div>
+          </FormField>
+
+          <FormField
+            label={
+              <span className="flex flex-wrap items-center justify-between gap-2">
+                <span>{t('egress.servicesLabel')}</span>
+                <span className="flex items-center gap-2 font-normal">
+                  <button
+                    type="button"
+                    className="text-xs text-fg-3 underline-offset-2 hover:text-fg hover:underline"
+                    onClick={() => setF((prev) => ({ ...prev, services: Array.from(new Set([...prev.services, ...QUICK_AI_SERVICES])) }))}
+                  >
+                    {t('egress.servicesPresetCommon')}
+                  </button>
+                  {f.services.length > 0 && (
+                    <button
+                      type="button"
+                      className="text-xs text-fg-3 underline-offset-2 hover:text-danger-text hover:underline"
+                      onClick={() => setF((prev) => ({ ...prev, services: [] }))}
+                    >
+                      {t('egress.servicesClear')}
+                    </button>
+                  )}
+                </span>
+              </span>
+            }
+            description={t('egress.servicesHint')}
+          >
+            <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-3">
+              {EGRESS_SERVICES.map((svc) => {
+                const selected = f.services.includes(svc.id);
+                return (
+                  <button
+                    key={svc.id}
+                    type="button"
+                    onClick={() => toggleService(svc.id)}
+                    className={cn(
+                      'flex h-9 items-center gap-2 rounded-lg border px-2.5 text-left text-xs font-medium transition-colors',
+                      selected
+                        ? 'border-primary bg-surface-3 text-fg ring-1 ring-primary/30'
+                        : 'border-line bg-surface text-fg-2 hover:border-line-strong hover:text-fg',
+                    )}
+                  >
+                    {svc.renderIcon()}
+                    <span className="min-w-0 flex-1 truncate">{t(svc.labelKey)}</span>
+                    {selected && <Check className="size-3.5 shrink-0 text-fg" />}
+                  </button>
+                );
+              })}
+            </div>
           </FormField>
         </div>
 
@@ -215,31 +388,36 @@ function EgressDialog({ nodeId, egress, onClose }: { nodeId: number; egress: Adm
           </>
         )}
 
-        <div className="grid gap-4 sm:grid-cols-[minmax(0,1fr)_8rem]">
-          <FormField label={`${t('common.remark')}${t('common.optionalSuffix')}`} description={t('egress.remarkHint')}>
-            <Input value={f.remark} maxLength={100} onChange={(e) => setF({ ...f, remark: e.target.value })} placeholder={t('egress.remarkPlaceholder')} />
-          </FormField>
-          <FormField label={t('common.sortOrder')}>
-            <Input type="number" min={0} value={f.sortOrder} onChange={(e) => setF({ ...f, sortOrder: e.target.value })} />
-          </FormField>
-        </div>
+        <FormField label={`${t('common.remark')}${t('common.optionalSuffix')}`} description={t('egress.remarkHint')}>
+          <Input value={f.remark} maxLength={100} onChange={(e) => setF({ ...f, remark: e.target.value })} placeholder={t('egress.remarkPlaceholder')} />
+        </FormField>
         <Switch checked={f.enabled} onCheckedChange={(enabled) => setF({ ...f, enabled })} label={t('egress.enabled')} description={t('egress.enabledDesc')} />
       </div>
     </Modal>
   );
 }
 
-/** 一个出口：类型、名称、地址、状态与使用的实例数 */
+/** 一个出口：地区旗帜、名称、属性标签、支持服务图标、地址、状态与使用的实例数 */
 function EgressRow({ e, onEdit, onDelete }: { e: AdminEgressDTO; onEdit: () => void; onDelete: () => void }) {
   const { t } = useI18n();
+  const countryName = useCountryName();
   const st = e.status;
   const target = e.wireguard ? e.wireguard.endpoint : e.proxy ? `${e.proxy.host}:${e.proxy.port}` : '';
   return (
     <div className="flex flex-wrap items-center gap-x-4 gap-y-2 px-4 py-3">
       <div className="min-w-0 flex-1">
         <div className="flex flex-wrap items-center gap-2">
+          {e.country && (
+            <span className="inline-flex items-center gap-1.5 text-[13px] font-medium text-fg-2">
+              <CountryFlag code={e.country} />
+              <span>{countryName(e.country)}</span>
+            </span>
+          )}
           <span className="truncate text-[14px] font-medium text-fg">{e.name}</span>
           <Tag tone={e.type === 'WIREGUARD' ? 'primary' : 'neutral'}>{t(`egress.typeName.${e.type}`)}</Tag>
+          {e.tags.map((tag) => (
+            <EgressTagBadge key={tag} tag={tag} className="h-5 px-1.5 text-[11px]" />
+          ))}
           {!e.enabled && <Tag>{t('egress.disabled')}</Tag>}
           {e.enabled && (
             <Badge tone={!st ? 'neutral' : st.ok ? 'success' : 'danger'} dot>
@@ -247,13 +425,27 @@ function EgressRow({ e, onEdit, onDelete }: { e: AdminEgressDTO; onEdit: () => v
             </Badge>
           )}
         </div>
-        <div className="mt-0.5 flex flex-wrap gap-x-3 text-xs text-fg-3">
+        <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-fg-3">
           <span className="font-mono">{target}</span>
           {e.wireguard && <span className="font-mono">{e.wireguard.address}</span>}
           {e.remark && <span>{e.remark}</span>}
         </div>
+        {e.services.length > 0 && (
+          <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+            {e.services.map((sid) => {
+              const svc = getEgressService(sid);
+              if (!svc) return null;
+              return (
+                <span key={sid} title={t(svc.labelKey)} className="inline-flex items-center gap-1 rounded border border-line bg-surface-2 px-1.5 py-0.5 text-[11px] text-fg-2">
+                  {svc.renderIcon()}
+                  <span>{t(svc.labelKey)}</span>
+                </span>
+              );
+            })}
+          </div>
+        )}
         {st && (
-          <div className="mt-0.5 flex flex-wrap gap-x-3 text-xs text-fg-3">
+          <div className="mt-1 flex flex-wrap gap-x-3 text-xs text-fg-3">
             {st.handshakeAt && <span>{t('egress.handshake', { time: fromNow(st.handshakeAt) })}</span>}
             {(st.rx > 0 || st.tx > 0) && <span className="tabular">↓ {formatBytes(st.rx)} · ↑ {formatBytes(st.tx)}</span>}
             {st.latency !== null && <span className="tabular">{t('egress.latency', { ms: st.latency })}</span>}
@@ -291,6 +483,7 @@ export function NodeEgressTab({ node }: { node: NodeDTO }) {
     onSuccess: (d) => {
       qc.setQueryData(key, d);
       void qc.invalidateQueries({ queryKey: ['node', node.id] });
+      void qc.invalidateQueries({ queryKey: ['store-products'] });
     },
     onError: (e) => toast.fromError(e),
   });
@@ -298,6 +491,7 @@ export function NodeEgressTab({ node }: { node: NodeDTO }) {
     mutationFn: (id: number) => api.delete<AdminNodeEgressDTO>(`/admin/nodes/${node.id}/egress/${id}`),
     onSuccess: (d) => {
       qc.setQueryData(key, d);
+      void qc.invalidateQueries({ queryKey: ['store-products'] });
       toast.success(t('egress.deleted'));
     },
     onError: (e) => toast.fromError(e),

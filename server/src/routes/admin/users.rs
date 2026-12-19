@@ -404,7 +404,7 @@ async fn get_user_instances(
                INNER JOIN "Node" n ON n."id" = i."nodeId"
                LEFT JOIN "Plan" pl ON pl."id" = i."planId"
                LEFT JOIN "Image" img ON img."id" = i."imageId"
-               LEFT JOIN "IpAddress" ip ON ip."id" = i."ipAddressId"
+               LEFT JOIN "IpAddress" ip ON ip."instanceId" = i."id"
                WHERE i."userId" = $1 AND i."status" <> 'DELETED'
                ORDER BY i."id" DESC"#,
             db_params![id],

@@ -479,6 +479,15 @@ export interface AdminPlanDTO extends PlanDTO {
 }
 
 /** 产品：套餐的上级分类，绑定可售宿主机 */
+export interface PublicEgressDTO {
+  id: number;
+  name: string;
+  country: string | null;
+  tags: string[];
+  services: string[];
+  remark: string | null;
+}
+
 export interface ProductDTO {
   id: number;
   name: string;
@@ -490,6 +499,8 @@ export interface ProductDTO {
   regions: string[];
   /** 地区 → 国家 / 地区代码（取该地区第一台宿主机），用于显示旗帜 */
   regionCountry: Record<string, string>;
+  /** 地区 → 该地区宿主机提供的智能分流公开出口列表 */
+  regionEgress?: Record<string, PublicEgressDTO[]>;
 }
 
 export interface AdminProductDTO extends ProductDTO {
@@ -2071,6 +2082,9 @@ export interface AdminEgressDTO {
   id: number;
   name: string;
   type: import('./enums').EgressType;
+  country: string | null;
+  tags: string[];
+  services: string[];
   enabled: boolean;
   sortOrder: number;
   remark: string | null;
@@ -2108,5 +2122,14 @@ export interface InstanceEgressDTO {
   available: boolean;
   /** 当前出口（null 为宿主机默认线路） */
   current: number | null;
-  options: { id: number; name: string; type: import('./enums').EgressType; remark: string | null; ok: boolean | null }[];
+  options: {
+    id: number;
+    name: string;
+    type: import('./enums').EgressType;
+    country: string | null;
+    tags: string[];
+    services: string[];
+    remark: string | null;
+    ok: boolean | null;
+  }[];
 }

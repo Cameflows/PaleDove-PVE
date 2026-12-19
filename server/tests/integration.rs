@@ -2566,6 +2566,7 @@ async fn regression_paginated_query_params_without_flatten() {
     let demo = h.login("demo", "demo123456").await;
     for path in [
         "/api/admin/users?page=1&pageSize=20",
+        "/api/admin/users/1/instances",
         "/api/admin/instances?page=1&pageSize=20&nodeId=1&userId=1",
         "/api/admin/tasks?page=1&pageSize=20",
         "/api/admin/logs?page=1&pageSize=20&userId=1",
@@ -2586,4 +2587,108 @@ async fn regression_paginated_query_params_without_flatten() {
         assert_eq!(st, StatusCode::OK, "GET {path} failed: {body}");
         assert!(body.get("items").and_then(|v| v.as_array()).is_some(), "GET {path}: {body}");
     }
+}
+
+#[tokio::test]
+async fn egress_metadata_display_in_store_and_redacts_secrets() {
+    let h = TestHarness::new(true).await;
+    run_seed(&h.state.db, &h.state.config).await.expect("seed");
+    let admin = h.login("admin", "AdminPassword123!").await;
+
+    // 找一台绑定到 NAT 产品的节点
+    let (_, _, prods_before) = h.req_json(Method::GET, "/api/public/products", None, None, None).await;
+    let nat_prod = prods_before
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| matches!(p["type"].as_str(), Some("LXC_NAT" | "KVM_NAT")))
+        .expect("seeded NAT product")
+        .clone();
+    let prod_id = nat_prod["id"].as_i64().unwrap() as i32;
+    let region = nat_prod["regions"][0].as_str().unwrap().to_string();
+
+    let (_, _, nodes_before) = h
+        .req_json(
+            Method::GET,
+            &format!("/api/public/products/{prod_id}/nodes?region={}", urlencoding::encode(&region)),
+            None,
+            None,
+            None,
+        )
+        .await;
+    let node_id = nodes_before["nodes"][0]["id"].as_i64().unwrap() as i32;
+
+    // 开启节点智能分流并添加带地区、标签与系统内置服务图标的出口
+    let (st, _, _) = h
+        .req_json(
+            Method::PUT,
+            &format!("/api/admin/nodes/{node_id}/egress/enabled"),
+            Some(&admin),
+            None,
+            Some(json!({ "enabled": true })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, _, created) = h
+        .req_json(
+            Method::POST,
+            &format!("/api/admin/nodes/{node_id}/egress"),
+            Some(&admin),
+            None,
+            Some(json!({
+                "name": "TW HiNet",
+                "type": "SOCKS5",
+                "country": "tw",
+                "tags": ["原生 IP", "家宽", "动态 IP", "原生 IP"],
+                "services": ["claude", "gemini", "openai", "youtube", "invalid-service-key"],
+                "enabled": true,
+                "sortOrder": 1,
+                "proxy": {
+                    "host": "198.51.100.8",
+                    "port": 1080,
+                    "username": "secret-user",
+                    "password": "secret-password"
+                }
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "create egress failed: {created}");
+    let item = &created["items"][0];
+    assert_eq!(item["country"], json!("TW"));
+    assert_eq!(item["tags"], json!(["原生 IP", "家宽", "动态 IP"]));
+    assert_eq!(item["services"], json!(["claude", "gemini", "openai", "youtube"]));
+
+    // 公开产品列表应立即返回 regionEgress，且不含任何凭据或端点
+    let (st, _, prods_after) = h.req_json(Method::GET, "/api/public/products", None, None, None).await;
+    assert_eq!(st, StatusCode::OK);
+    let prod = prods_after
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == json!(prod_id))
+        .unwrap();
+    let reg_eg = prod["regionEgress"][&region].as_array().expect("regionEgress array");
+    assert_eq!(reg_eg.len(), 1);
+    assert_eq!(reg_eg[0]["name"], json!("TW HiNet"));
+    assert_eq!(reg_eg[0]["country"], json!("TW"));
+    assert_eq!(reg_eg[0]["tags"], json!(["原生 IP", "家宽", "动态 IP"]));
+    assert_eq!(reg_eg[0]["services"], json!(["claude", "gemini", "openai", "youtube"]));
+    assert!(reg_eg[0].get("proxy").is_none());
+    assert!(reg_eg[0].get("wireguard").is_none());
+
+    // 节点列表也应附带该节点的公开出口信息
+    let (st, _, nodes_after) = h
+        .req_json(
+            Method::GET,
+            &format!("/api/public/products/{prod_id}/nodes?region={}", urlencoding::encode(&region)),
+            None,
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let node_eg = nodes_after["nodes"][0]["egresses"].as_array().expect("node egresses");
+    assert_eq!(node_eg.len(), 1);
+    assert_eq!(node_eg[0]["country"], json!("TW"));
 }

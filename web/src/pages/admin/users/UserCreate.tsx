@@ -34,7 +34,7 @@ export default function AdminUserCreate() {
   return (
     <>
       <PageHeader back={back} title={t('users.create')} />
-      <form className="max-w-4xl" onSubmit={(event) => {
+      <form onSubmit={(event) => {
         event.preventDefault();
         if (!save.isPending) save.mutate();
       }}>
