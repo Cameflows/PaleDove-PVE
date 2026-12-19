@@ -21,7 +21,6 @@ use crate::i18n::t;
 use crate::kv::KvStore;
 use crate::services::models::{find_node_by_id, NodeRow};
 use crate::services::node_architecture::cache_node_architecture;
-use crate::services::spec::{vm_cpu_quota_usec, vm_cpu_weight};
 use crate::state::AppState;
 
 pub const AGENT_REPORT_INTERVAL: i64 = 10;
@@ -347,38 +346,4 @@ pub async fn get_host_report_json(kv: &KvStore, node_id: i32) -> Option<Value> {
 
 pub async fn clear_host_report(kv: &KvStore, node_id: i32) {
     let _ = kv.del(&report_key(node_id)).await;
-}
-
-pub async fn vm_limits_text(state: &AppState, node: &NodeRow) -> Result<String, AppError> {
-    let rows = state
-        .db
-        .query_all(
-            r#"SELECT "vmid", "type", "cpu", "cpuAllowance", "cpuPriority", "protectionState" FROM "Instance"
-               WHERE "nodeId" = $1 AND "type" IN ('KVM_NAT', 'KVM_IPV4') AND "vmid" IS NOT NULL
-                 AND "status" IN ('RUNNING', 'STOPPED', 'ERROR', 'REINSTALLING')
-               ORDER BY "id" ASC"#,
-            db_params![node.id],
-        )
-        .await?;
-    let pve_node = if node.pve_node.is_empty() {
-        "pve"
-    } else {
-        node.pve_node.as_str()
-    };
-    let mut out = String::new();
-    for r in rows {
-        let Some(vmid) = r.opt_i32("vmid") else { continue };
-        let ty = r.str("type");
-        let cpu = r.i32("cpu");
-        let protection = super::protection::ProtectionState::from_json(r.opt_json("protectionState"));
-        let quota = vm_cpu_quota_usec(&ty, cpu, protection.cpu_allowance(r.opt_i32("cpuAllowance")));
-        let weight = vm_cpu_weight(&ty, r.opt_i32("cpuPriority"));
-        if quota.is_none() && weight.is_none() {
-            continue;
-        }
-        let q = quota.map(|v| v.to_string()).unwrap_or_else(|| "-".to_string());
-        let w = weight.map(|v| v.to_string()).unwrap_or_else(|| "-".to_string());
-        out.push_str(&format!("{pve_node} {vmid} {q} {w}\n"));
-    }
-    Ok(out)
 }

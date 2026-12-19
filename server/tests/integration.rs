@@ -358,6 +358,16 @@ async fn purchase_mock_pve_lifecycle_and_tickets() {
 
     // Execute queued CREATE task via MockPveClient
     h.drain_tasks().await;
+    {
+        use paledove_server::services::models::{find_instance_by_id, find_node_by_id};
+        let row = find_instance_by_id(&h.state.db, inst_id as i32).await.unwrap().unwrap();
+        let node = find_node_by_id(&h.state.db, row.node_id).await.unwrap().unwrap();
+        let pve = h.state.pve.get(&node.to_conn()).await;
+        let cfg = pve.get_instance(&row.pve_ref()).await.unwrap().config;
+        assert_eq!(row.r#type, "LXC_NAT");
+        assert_eq!(cfg["cpulimit"].as_f64(), Some(0.5));
+        assert_eq!(cfg["cpuunits"], 100);
+    }
 
     let (st, _, inst) = h
         .req_json(
@@ -553,6 +563,20 @@ async fn agent_hmac_protocol_registration_and_report() {
     assert_eq!(body["ok"], json!(true));
     assert!(body["interval"].is_number());
     assert_eq!(body["ksm"]["enabled"], true);
+    // Old agents must receive a signed empty list and retire their transient overrides.
+    let path = "/api/agent/nodes/vm-limits";
+    let nonce = "retired-limits-123456";
+    let signature = hmac_hex(&secret, &signing_payload("GET", path, &ts, nonce, &body_hash(&[])));
+    let req = Request::builder().uri(path)
+        .header("x-paledove-node", node_id.to_string())
+        .header("x-paledove-timestamp", &ts)
+        .header("x-paledove-nonce", nonce)
+        .header("x-paledove-signature", signature)
+        .body(Body::empty()).unwrap();
+    let resp = h.app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(resp.headers().contains_key("x-paledove-signature"));
+    assert!(resp.into_body().collect().await.unwrap().to_bytes().is_empty());
     let report = get_host_report(&h.state.kv, node_id).await.unwrap();
     assert_eq!(report.ksm.unwrap()["savedBytes"], 8192);
     let (code, _, data) = h.req_json(Method::PUT, &url, Some(&admin), None, Some(json!({"mode":"host"}))).await;
@@ -1193,7 +1217,6 @@ fn regression_heleket_preserve_order_and_unlimited_bandwidth_throttle() {
 #[tokio::test]
 async fn protection_plan_to_mock_pve_and_recovery() {
     use paledove_server::services::{
-        agent::vm_limits_text,
         metrics::collect_node,
         models::{find_instance_by_id, find_node_by_id},
     };
@@ -1213,6 +1236,13 @@ async fn protection_plan_to_mock_pve_and_recovery() {
         .unwrap();
     let id = plan["id"].as_i64().unwrap();
     let plan_url = format!("/api/admin/plans/{id}");
+    for body in [
+        json!({"cpuAllowance": -1}), json!({"cpuAllowance": 101}), json!({"cpuAllowance": 1.5}),
+        json!({"cpuPriority": 11}), json!({"cpuPriority": -1}), json!({"cpu": 0}),
+        json!({"cpu": 200, "cpuAllowance": 75}),
+    ] {
+        assert_eq!(h.req_json(Method::PATCH, &plan_url, Some(&admin), None, Some(body)).await.0, StatusCode::BAD_REQUEST);
+    }
     let rule = |limit| {
         json!({
             "enabled":true, "threshold":90, "durationMinutes":1, "limit":limit, "recoveryMinutes":30
@@ -1353,10 +1383,7 @@ async fn protection_plan_to_mock_pve_and_recovery() {
         cfg["scsi1"],
         "local-lvm:vm-data,size=8G,backup=0,iops_wr=100,mbps_rd=5,mbps_wr=3"
     );
-    assert!(vm_limits_text(&h.state, &node)
-        .await
-        .unwrap()
-        .contains(" 400000 "));
+    assert_eq!(cfg["cpuunits"], 100);
     let active = find_instance_by_id(&h.state.db, inst_id)
         .await
         .unwrap()
@@ -1418,7 +1445,58 @@ async fn protection_plan_to_mock_pve_and_recovery() {
         .unwrap()
         .protection_state
         .is_empty());
-    assert!(vm_limits_text(&h.state, &node).await.unwrap().is_empty());
+    // KSM permission belongs to the guest, independent of host KSM policy.
+    let ksm = format!("/api/admin/instances/{inst_id}/ksm");
+    assert_eq!(h.req_json(Method::GET, &ksm, None, None, None).await.0, StatusCode::UNAUTHORIZED);
+    let (status, _, data) = h.req_json(Method::GET, &ksm, Some(&admin), None, None).await;
+    assert_eq!(status, StatusCode::OK, "{data}");
+    assert_eq!(data["allow"], true);
+    let (status, _, data) = h.req_json(Method::PUT, &ksm, Some(&admin), None, Some(json!({"allow":false}))).await;
+    assert_eq!(status, StatusCode::OK, "{data}");
+    let mut expected_cfg = pve.get_instance(&rf).await.unwrap().config;
+    assert_eq!(expected_cfg["allow-ksm"], 0);
+    expected_cfg.insert("net0".into(), json!("virtio,bridge=vmbr0,tag=22,firewall=1"));
+    pve.update_config(&rf, [("net0".into(), expected_cfg["net0"].clone())].into(), &[]).await.unwrap();
+    // Apply and clear a live CPU cap without any host agent.
+    let url = format!("/api/admin/instances/{inst_id}");
+    for (allowance, priority, expected, weight) in [
+        (Some(1), Some(0), 0.02, 1),
+        (Some(75), Some(4), 1.5, 40),
+        (Some(100), None, 2.0, 100),
+        (None, None, 0.0, 100),
+    ] {
+        let body = json!({"cpuAllowance": allowance, "cpuPriority": priority, "resourceProtection": null});
+        let (status, _, data) = h.req_json(Method::PATCH, &url, Some(&admin), None, Some(body)).await;
+        assert_eq!(status, StatusCode::OK, "{data}");
+        h.drain_tasks().await;
+        let cfg = pve.get_instance(&rf).await.unwrap().config;
+        assert_eq!(cfg["cpulimit"].as_f64(), Some(expected));
+        assert_eq!(cfg["cpuunits"], weight);
+        for (k, v) in &expected_cfg {
+            if k != "cpuunits" && k != "cpulimit" {
+                assert_eq!(cfg.get(k), Some(v), "CPU update changed {k}");
+            }
+        }
+        assert_eq!(cfg["net2"], "virtio,bridge=vmbr9,rate=25");
+    }
+
+    let batch = "/api/admin/instances/batch";
+    for (pct, expected_ok) in [(0, 0), (25, 1)] {
+        let payload = json!({"ids":[inst_id],"action":"config","config":{"cpu":4,"cpuAllowance":pct,"cpuPriority":7}});
+        let (status, _, data) = h.req_json(Method::POST, batch, Some(&admin), None, Some(payload)).await;
+        assert_eq!(status, StatusCode::OK, "{data}");
+        assert_eq!(data["ok"], expected_ok, "{data}");
+        h.drain_tasks().await;
+    }
+    let cfg = pve.get_instance(&rf).await.unwrap().config;
+    assert_eq!(cfg["cpulimit"].as_f64(), Some(1.0));
+    assert_eq!(cfg["cpuunits"], 70);
+    assert_eq!(cfg["cores"], 4);
+    assert_eq!(cfg["net0"], expected_cfg["net0"]);
+    pve.update_config(&rf, [("description".into(), json!("unmanaged"))].into(), &[]).await.unwrap();
+    let (status, _, _) = h.req_json(Method::PUT, &ksm, Some(&admin), None, Some(json!({"allow":true}))).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(pve.get_instance(&rf).await.unwrap().config["allow-ksm"], 0);
 }
 
 #[tokio::test]
@@ -1470,6 +1548,115 @@ async fn protection_http_metrics_requests_full_qemu_status_only_when_needed() {
     assert_eq!(state.nic_bytes.as_ref().unwrap()["tap104i0"], [10,20]);
     assert_eq!(state.nic_bytes.as_ref().unwrap()["tap104i2"], [5_000_000_000,8_000_000_000]);
     assert_eq!(state.cpu_ratio, Some(0.93));
+    server.abort();
+}
+
+#[tokio::test]
+async fn new_nodes_default_to_native_traffic() {
+    use paledove_server::services::models::find_node_by_id;
+    let h = TestHarness::new(true).await;
+    run_seed(&h.state.db, &h.state.config).await.unwrap();
+    let admin = h.login("admin", "AdminPassword123!").await;
+    let (status, _, data) = h.req_json(Method::POST, "/api/admin/nodes", Some(&admin), None,
+        Some(json!({"name":"native-test", "country":"US", "address":"mock://native", "installAgent":false}))).await;
+    assert_eq!(status, StatusCode::OK, "{data}");
+    let id = data["node"]["id"].as_i64().unwrap() as i32;
+    let node = find_node_by_id(&h.state.db, id).await.unwrap().unwrap();
+    assert_eq!(node.traffic_source, "pve");
+    assert!(!node.install_agent);
+}
+
+#[tokio::test]
+async fn native_pve_http_cpu_ksm_and_netstat() {
+    use axum::{extract::Path, routing::get, Json};
+    use paledove_server::pve::{types::PveRef, NodeConn};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let h = TestHarness::new(false).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let count = std::sync::Arc::new(AtomicUsize::new(0));
+    let hits = count.clone();
+    let router = Router::new()
+        .route("/api2/json/nodes/pve/status", get(|| async {
+            Json(json!({"data":{"cpu":0.125,"ksm":{"shared":"4194304"}}}))
+        }))
+        .route("/api2/json/nodes/pve/lxc", get(|| async {
+            Json(json!({"data":[{"vmid":"101","status":"running","netin":9000000,"netout":9000000}]}))
+        }))
+        .route("/api2/json/nodes/pve/qemu", get(|| async {
+            Json(json!({"data":[{"vmid":102,"status":"running"}]}))
+        }))
+        .route("/api2/json/nodes/pve/netstat", get(move || {
+            let n = hits.fetch_add(1, Ordering::SeqCst);
+            async move {
+                let mut rows = json!([
+                    {"vmid":"101","dev":"net0","in":"4294967296","out":300},
+                    {"vmid":101,"dev":"net1","in":200,"out":"100"},
+                    {"vmid":101,"dev":"net2","in":9000000,"out":9000000},
+                    {"vmid":102,"dev":"net0","in":10,"out":20},
+                    {"vmid":"101x","dev":"net0","in":10,"out":20}
+                ]);
+                match n {
+                    0 => (),
+                    1 => rows[1]["in"] = json!(-1),
+                    2 => rows[1]["in"] = json!(0.5),
+                    3 => rows[2]["dev"] = json!("net0"),
+                    4 => return (StatusCode::FORBIDDEN, Json(json!({}))),
+                    _ => return (StatusCode::NOT_FOUND, Json(json!({}))),
+                }
+                (StatusCode::OK, Json(json!({"data":rows})))
+            }
+        }))
+        .route("/api2/json/nodes/pve/{kind}/{id}/config", get(|Path((kind, _)): Path<(String, i32)>| async move {
+            let cfg = if kind == "lxc" {
+                json!({"net0":"eth0","net1":"eth1","net2":"vpc"})
+            } else {
+                json!({"net0":"virtio"})
+            };
+            Json(json!({"data":cfg}))
+        }).put(|Path((kind, id)): Path<(String, i32)>, Json(body): Json<Value>| async move {
+            assert!(matches!((kind.as_str(), id), ("lxc", 101) | ("qemu", 102)));
+            assert_eq!(body, json!({"cpulimit":0.01,"cpuunits":1}));
+            Json(json!({"data": if kind == "lxc" { Some("UPID:test") } else { None }}))
+        }))
+        .route("/api2/json/nodes/pve/tasks/{upid}/status", get(|| async {
+            Json(json!({"data":{"status":"stopped","exitstatus":"test failure"}}))
+        }));
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let client = h.state.pve.get(&NodeConn {
+        id: 1,
+        endpoint: format!("http://{addr}"),
+        pve_node: "pve".into(),
+        pve_token_id: "test@pve!local".into(),
+        pve_token_secret_enc: None,
+        server_fingerprint: None,
+    }).await;
+    let res = client.get_resources().await.unwrap();
+    assert_eq!(res.cpu_percent, Some(12.5));
+    assert_eq!(res.ksm_shared, Some(4194304));
+    client.list_metrics(false).await.unwrap();
+    assert_eq!(count.load(Ordering::SeqCst), 0);
+    let full = client.list_metrics(true).await.unwrap();
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+    let lxc = full[0].state.as_ref().unwrap().nic_bytes.as_ref().unwrap();
+    assert_eq!(lxc.len(), 2);
+    assert_eq!(lxc["veth101i0"], [4294967296, 300]);
+    assert_eq!(lxc["veth101i1"], [200, 100]);
+    assert_eq!(full[1].state.as_ref().unwrap().nic_bytes.as_ref().unwrap()["tap102i0"], [10, 20]);
+    for _ in 0..5 {
+        let guests = client.list_metrics(true).await.unwrap();
+        assert!(guests[0].state.as_ref().unwrap().nic_bytes.is_none());
+    }
+    for (id, ty) in [(101,"LXC_NAT"),(102,"KVM_NAT")] {
+        let rf = PveRef::from_instance(Some(id), "", ty);
+        let set = [("cpulimit".into(), json!(0.01)), ("cpuunits".into(), json!(1))].into();
+        let result = client.update_config(&rf, set, &[]).await;
+        if id == 101 {
+            assert_eq!(result.unwrap_err().message, "test failure");
+        } else {
+            result.unwrap();
+        }
+    }
     server.abort();
 }
 
@@ -1748,4 +1935,189 @@ async fn pve_only_traffic_separates_vpc_and_never_double_charges() {
     let switched = find_instance_by_id(db, id).await.unwrap().unwrap();
     assert!(switched.traffic_counters.is_none());
     assert_eq!((switched.traffic_in, switched.traffic_out), (300, 600));
+}
+
+fn theme_zip(manifest: Value, extra: &[(&str, &str)]) -> Vec<u8> {
+    use std::io::{Cursor, Write};
+    use zip::{write::SimpleFileOptions, ZipWriter};
+    let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+    let mut add = |name: &str, content: &str| {
+        writer.start_file(format!("pkg/{name}"), SimpleFileOptions::default()).unwrap();
+        writer.write_all(content.as_bytes()).unwrap();
+    };
+    add("theme.json", &manifest.to_string());
+    add("dist/index.html", "<html><head><title>PaleDove</title></head><body>Front</body></html>");
+    for (name, content) in extra {
+        add(name, content);
+    }
+    writer.finish().unwrap().into_inner()
+}
+
+async fn theme_upload(h: &TestHarness, admin: &str, action: &str, bytes: &[u8]) -> (StatusCode, Value) {
+    let mut body = b"--test\r\nContent-Disposition: form-data; name=\"file\"; filename=\"demo.zip\"\r\nContent-Type: application/zip\r\n\r\n".to_vec();
+    body.extend_from_slice(bytes);
+    body.extend_from_slice(b"\r\n--test--\r\n");
+    let req = Request::builder().method(Method::POST)
+        .uri(format!("/api/admin/themes/{action}"))
+        .header(COOKIE, admin)
+        .header("x-requested-with", "XMLHttpRequest")
+        .header(CONTENT_TYPE, "multipart/form-data; boundary=test")
+        .body(Body::from(body)).unwrap();
+    let resp = h.app.clone().oneshot(req).await.unwrap();
+    let status = resp.status();
+    let body = resp.into_body().collect().await.unwrap().to_bytes();
+    (status, serde_json::from_slice(&body).unwrap())
+}
+
+async fn theme_page(h: &TestHarness, path: &str, cookie: &str) -> String {
+    let req = Request::builder().uri(path).header(COOKIE, cookie).body(Body::empty()).unwrap();
+    let resp = h.app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK, "{path}");
+    if path.contains("/preview?") {
+        assert_eq!(resp.headers()["x-frame-options"], "SAMEORIGIN");
+        assert!(!resp.headers().contains_key(SET_COOKIE));
+    }
+    String::from_utf8(resp.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap()
+}
+
+#[tokio::test]
+async fn theme_install_preview_assign_upgrade_and_recovery() {
+    let mut h = TestHarness::new(true).await;
+    let web = h._dir.path().join("web");
+    std::fs::create_dir_all(&web).unwrap();
+    std::fs::write(web.join("index.html"), r#"<html><head><title>PaleDove</title><meta content="old" name="description"></head><body>Builtin</body></html>"#).unwrap();
+    Arc::make_mut(&mut h.state.config).web_dist = Some(web);
+    h.app = build_router(h.state.clone());
+    run_seed(&h.state.db, &h.state.config).await.unwrap();
+    let admin = h.login("admin", "AdminPassword123!").await;
+    let a = json!({
+        "short": "Alpha", "name": "A", "version": "1", "areas": ["public", "auth"],
+        "routes": ["/", "/login"], "excludeRoutes": ["/help"],
+        "entries": {"auth":"dist/login.html"},
+        "configuration": { "type":"managed", "data":[
+            {"key":"title", "name":"Title", "type":"string", "required":true},
+            {"key":"accent", "name":"Color", "type":"color", "default":"#abc"},
+            {"key":"enabled", "name":"Show", "type":"switch"},
+            {"key":"items", "name":"Products", "type":"products"}
+        ]}
+    });
+    let files = [("dist/login.html", r#"<html><head><script src="/assets/app.js"></script></head><body>Sign in</body></html>"#), ("dist/assets/app.js", "Alpha")];
+    let zip = theme_zip(a.clone(), &files);
+    let (status, info) = theme_upload(&h, &admin, "inspect", &zip).await;
+    assert_eq!(status, StatusCode::OK, "{info}");
+    assert!(info["replaces"].is_null());
+    assert_eq!(info["revision"], "new");
+    assert_eq!(info["files"], 4);
+    assert!(!h.state.config.theme_directory.join("Alpha").exists());
+    let (status, installed) = theme_upload(&h, &admin, "upload", &zip).await;
+    assert_eq!(status, StatusCode::OK, "{installed}");
+    assert_eq!(theme_upload(&h, &admin, "upload?expected=new", &zip).await.0, StatusCode::CONFLICT);
+    let preview = "/api/admin/themes/Alpha/preview?area=auth";
+    assert_eq!(h.req_json(Method::GET, preview, None, None, None).await.0, StatusCode::UNAUTHORIZED);
+    let page = theme_page(&h, preview, &admin).await;
+    assert!(page.contains("/themes/Alpha/dist/assets/app.js"));
+    assert!(page.contains("Sign in") && page.contains("replaceState") && page.contains("/login"));
+    assert!(theme_page(&h, "/login", "").await.contains("Builtin"));
+    let settings = "/api/admin/themes/Alpha/settings";
+    for bad in [json!({"title":""}), json!({"title":"A","accent":"red;"}), json!({"title":"A","enabled":"false"})] {
+        assert_eq!(h.req_json(Method::PUT, settings, Some(&admin), None, Some(bad)).await.0, StatusCode::BAD_REQUEST);
+    }
+    let inputs = json!({"title":"Example","enabled":true,"items":[1,1,99999]});
+    let (status, _, data) = h.req_json(Method::PUT, settings, Some(&admin), None, Some(inputs)).await;
+    assert_eq!(status, StatusCode::OK, "{data}");
+    assert_eq!(data["publicValues"]["items"], json!([1]));
+    let b = json!({"name":"B","short":"Beta","areas":["console"], "configuration":{"type":"raw","data":"<p>Config</p>"}});
+    assert_eq!(theme_upload(&h, &admin, "upload", &theme_zip(b, &[])).await.0, StatusCode::OK);
+    let raw = json!({"hero": "Beta", "options": [1, 2]});
+    let (status, _, result) = h.req_json(Method::POST, "/api/admin/theme/settings?theme=Beta", Some(&admin), None, Some(raw.clone())).await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert_eq!(result["values"], raw);
+    for area_themes in [json!({"console":"Beta"}), json!({"public":"Alpha","auth":"Alpha"})] {
+        let (status, _, result) = h.req_json(Method::PUT, "/api/admin/themes/areas", Some(&admin), None, Some(json!({"areaThemes":area_themes}))).await;
+        assert_eq!(status, StatusCode::OK, "{result}");
+        assert_eq!(result["areaThemes"]["console"], "Beta");
+    }
+    let (_, _, beta) = h.req_json(Method::GET, "/api/public/theme?area=console", None, None, None).await;
+    assert_eq!(beta["settings"], raw);
+    assert_eq!(beta["areas"], json!(["console"]));
+    assert_eq!(beta["routes"], json!([]));
+    assert_eq!(beta["excludeRoutes"], json!([]));
+    assert_eq!(beta["areaRules"]["auth"]["entry"], "dist/login.html");
+    assert_eq!(h.req_json(Method::GET, "/api/public/theme?short=Missing", None, None, None).await.0, StatusCode::NOT_FOUND);
+    assert!(theme_page(&h, "/login", "").await.contains("Sign in"));
+    assert!(theme_page(&h, "/help", "").await.contains("Builtin"));
+    assert!(theme_page(&h, "/console/dashboard", "").await.contains("Beta"));
+    let (_, info) = theme_upload(&h, &admin, "inspect", &zip).await;
+    assert_eq!(info["replaces"], "1");
+    assert_eq!(info["assignedAreas"], json!(["public", "auth"]));
+    let mut v2 = a.clone();
+    v2["short"] = json!("alpha");
+    v2["version"] = json!("2");
+    let expected = format!("upload?expected={}", info["revision"].as_str().unwrap());
+    assert_eq!(theme_upload(&h, &admin, &expected, &theme_zip(v2, &files)).await.0, StatusCode::OK);
+    let (_, _, alpha) = h.req_json(Method::GET, "/api/public/theme?area=auth", None, None, None).await;
+    assert_eq!(alpha["theme"], "alpha");
+    assert_eq!(alpha["settings"]["title"], "Example");
+    assert_eq!(h.req_json(Method::DELETE, "/api/admin/themes/alpha", Some(&admin), None, None).await.0, StatusCode::CONFLICT);
+    let custom = json!({"customTitle":"Example", "customDescription":"New", "customCss":"body{color:red}", "customHead":"<script>appHead()</script>", "customBody":"<p>appBody</p>"});
+    let style = json!({"accent":"#2563eb", "radius":10, "areas":["admin"]});
+    for (route, payload) in [("custom", custom), ("appearance", style)] {
+        assert_eq!(h.req_json(Method::PUT, &format!("/api/admin/themes/{route}"), Some(&admin), None, Some(payload)).await.0, StatusCode::OK);
+    }
+    let page = theme_page(&h, "/admin", "").await;
+    for marker in ["appHead", "appBody", "pd-custom-css", "pd-appearance", "--pd-radius:10px", "#2563eb", "New"] {
+        assert!(page.contains(marker), "missing {marker}: {page}");
+    }
+    assert!(!page.contains("old"));
+    for path in ["/", "/admin", "/login"] {
+        let page = theme_page(&h, path, "pd_builtin_ui=1").await;
+        assert!(page.contains("Builtin"));
+        for marker in ["appHead", "appBody", "pd-custom-css", "pd-appearance", "Example"] {
+            assert!(!page.contains(marker), "{page}");
+        }
+    }
+    let dir = h.state.config.theme_directory.join("alpha");
+    std::fs::remove_file(dir.join("dist/index.html")).unwrap();
+    assert!(theme_page(&h, "/", "").await.contains("Builtin"));
+    std::fs::write(dir.join("dist/index.html"), "Front").unwrap();
+    assert_eq!(h.req_json(Method::PUT, "/api/admin/themes/active", Some(&admin), None, Some(json!({"short":"default"}))).await.0, StatusCode::OK);
+    assert_eq!(h.req_json(Method::DELETE, "/api/admin/themes/alpha", Some(&admin), None, None).await.0, StatusCode::OK);
+    assert!(!dir.exists());
+}
+
+#[tokio::test]
+async fn theme_package_checks_and_official_starter() {
+    let h = TestHarness::new(true).await;
+    run_seed(&h.state.db, &h.state.config).await.unwrap();
+    let admin = h.login("admin", "AdminPassword123!").await;
+    let starter: Value = serde_json::from_str(include_str!("../../docs/theme-starter/paledove-theme.json")).unwrap();
+    let pack = theme_zip(starter, &[("preview.svg", "<svg/>")]);
+    let (status, result) = theme_upload(&h, &admin, "upload", &pack).await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    let mut bad = json!({"short":"AuroraStarter","name":"Invalid"});
+    for pack in [
+        theme_zip(json!({"short":"Demo","name":"Demo","preview":"missing.png"}), &[]),
+        theme_zip(bad.clone(), &[("dist/assets", "file"), ("dist/assets/app.js", "conflict")]),
+    ] {
+        assert_eq!(theme_upload(&h, &admin, "inspect", &pack).await.0, StatusCode::BAD_REQUEST);
+    }
+    for file in ["../escape", "dist/INDEX.html", "paledove-theme.json", "D:/file", "dist/file:alt"] {
+        let pack = theme_zip(bad.clone(), &[(file, "invalid")]);
+        assert_eq!(theme_upload(&h, &admin, "upload", &pack).await.0, StatusCode::BAD_REQUEST, "{file}");
+    }
+    for cfg in [
+        json!({"type":"invalid"}),
+        json!({"type":"managed","data":[{"type":"select","key":"x","name":"X"}]}),
+        json!({"data":[{"key":"x","type":"string","name":"X"},{"key":"x","type":"switch","name":"Y"}]}),
+        json!({"type":"redirect","data":"//invalid.test"}),
+    ] {
+        bad["configuration"] = cfg;
+        let pack = theme_zip(bad.clone(), &[]);
+        for action in ["inspect", "upload"] {
+            assert_eq!(theme_upload(&h, &admin, action, &pack).await.0, StatusCode::BAD_REQUEST);
+        }
+    }
+    let (_, _, original) = h.req_json(Method::GET, "/api/public/theme?short=AuroraStarter", None, None, None).await;
+    assert!(original["settings"]["heroHeadline"].is_string());
+    assert!(!h.state.config.theme_directory.join("escape").exists());
 }

@@ -1,4 +1,4 @@
-import { CPU_PRIORITY_MAX, isVmType, PROCESS_LIMIT_MIN, type InstanceType, type PlanDTO, type ProtectionState } from '../shared/index';
+import { CPU_PRIORITY_MAX, isVmType, type InstanceType, type PlanDTO, type ProtectionState } from '../shared/index';
 import { ProtectionCards, protectionForm, protectionPayload } from './resource-protection';
 import { FormField, Input, InputGroup } from '@/components/ui/input';
 import { Select } from '@/components/ui/select';
@@ -49,7 +49,7 @@ export function limitPayload(f: LimitForm, type: InstanceType) {
   const write = Number(f.diskWrite) || 0;
   return {
     resourceProtection: protectionPayload(f.protection, isVmType(type)),
-    cpuAllowance: opt(f.cpuAllowance) || null,
+    cpuAllowance: opt(f.cpuAllowance),
     cpuPriority: opt(f.cpuPriority),
     processLimit: isVmType(type) ? null : opt(f.processLimit),
     diskRead: f.diskReadUnit === 'MB' ? read : 0,
@@ -60,17 +60,25 @@ export function limitPayload(f: LimitForm, type: InstanceType) {
 }
 
 /** 性能限制的输入项（不含外层网格）；hints 为 true 时显示每项的说明 */
-export function LimitFields({ value, onChange, type, hints = true, active }: { active?: ProtectionState; value: LimitForm; onChange: (v: LimitForm) => void; type: InstanceType; hints?: boolean }) {
+export function LimitFields({ value, onChange, type, cores, hints = true, active }: { cores: string; active?: ProtectionState; value: LimitForm; onChange: (v: LimitForm) => void; type: InstanceType; hints?: boolean }) {
   const { t } = useI18n();
   const vm = isVmType(type);
+  const pct = Number(value.cpuAllowance);
+  const cpu = Number(cores);
+  const limit = Number.isInteger(cpu) && cpu > 0 && Number.isInteger(pct) && pct > 0 && pct <= 100
+    ? cpu * pct / 100 : null;
+  const weight = Math.max(1, Number(value.cpuPriority || 10) * 10);
+  const invalid = vm && limit !== null && limit > 128;
   const units = [
     { value: 'MB' as const, label: 'MB/s', description: t('limits.unitMbDesc') },
     { value: 'IOPS' as const, label: 'IOPS', description: t('limits.unitIopsDesc') },
   ];
-  const field = (k: 'cpuAllowance' | 'cpuPriority' | 'processLimit', label: MessageKey, unit: string, desc: MessageKey, opts: { min?: number; max?: number; placeholder?: string } = {}) => (
+  const field = (k: 'cpuAllowance' | 'cpuPriority', label: MessageKey, unit: string, desc: MessageKey, opts: { min?: number; max?: number; placeholder?: string } = {}) => (
     <FormField key={k} label={t(label)} description={hints ? t(desc) : undefined}>
       <InputGroup
         type="number"
+        aria-label={t(label)}
+        aria-invalid={k === 'cpuAllowance' && invalid || undefined}
         min={opts.min ?? 0}
         max={opts.max}
         value={value[k]}
@@ -94,11 +102,20 @@ export function LimitFields({ value, onChange, type, hints = true, active }: { a
   };
   return (
     <>
-      {field('cpuAllowance', 'plans.cpuAllowance', '%', vm ? 'limits.cpuAllowanceVmHint' : 'plans.cpuAllowanceHint', { min: 1, max: 100 })}
-      {field('cpuPriority', 'limits.cpuPriority', `/ ${CPU_PRIORITY_MAX}`, vm ? 'limits.cpuPriorityVmHint' : 'limits.cpuPriorityHint', { max: CPU_PRIORITY_MAX, placeholder: t('limits.default') })}
-      {!vm && field('processLimit', 'limits.processLimit', t('limits.unitProcess'), 'limits.processLimitHint', { min: PROCESS_LIMIT_MIN })}
-      {diskField('diskRead', 'limits.diskReadLimit')}
-      {diskField('diskWrite', 'limits.diskWriteLimit')}
+      {field('cpuAllowance', 'plans.cpuAllowance', '%', 'plans.cpuAllowanceHint', { min: 1, max: 100 })}
+      {field('cpuPriority', 'limits.cpuPriority', `/ ${CPU_PRIORITY_MAX}`, 'limits.cpuPriorityHint', { max: CPU_PRIORITY_MAX, placeholder: t('limits.default') })}
+      {vm && diskField('diskRead', 'limits.diskReadLimit')}
+      {vm && diskField('diskWrite', 'limits.diskWriteLimit')}
+      <div className="col-span-full space-y-1 text-xs text-fg-3" aria-live="polite">
+        <p className={invalid ? 'text-danger-text' : undefined}>
+          {invalid ? t('limits.maxKvm') : t('limits.nativeCpu', {
+            limit: value.cpuAllowance === '' ? t('common.unlimited') : (limit ?? '—'),
+            weight: Number.isInteger(weight) && weight <= 100 && Number(value.cpuPriority) >= 0 ? weight : '—',
+          })}
+        </p>
+        {!hints && <p>{t('plans.cpuAllowanceHint')}</p>}
+      </div>
+      {!vm && <p className="col-span-full text-xs text-fg-3">{t('limits.lxcHint')}</p>}
       <ProtectionCards
         value={value.protection}
         vm={vm}

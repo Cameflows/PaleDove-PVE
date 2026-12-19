@@ -3,16 +3,21 @@
 常驻在宿主机上的 Agent（Go，只用标准库）：
 
 - 每 10 秒（间隔由面板回复下发）上报宿主机实时状态：CPU 使用率与核心数、内存、SWAP、根分区、负载、进程数、运行时长、系统与内核版本，以及 Proxmox VE 检测（节点名、版本与可用性）。
-- 每 30 秒从面板拉取虚拟机的 CPU 限制，把 QEMU 进程放入 systemd scope（`paledove-vm-<VMID>.scope`）并设置 CPUQuota / CPUWeight；面板取消限制后自动解除。
 - 按面板下发的升级指令自动升级。
 - 节点测试（宿主机设置中启用后）：每小时向内置的国内 31 个省份 × 三网共 93 个目标发送 ICMP Ping（每个目标 4 次，取平均延迟与丢包率；没有原始套接字权限时退回 TCP 连接测速），结果展示在购买页「节点测试」。
-- 实例资源上报（0.5.0 起，能力 `instance-stats`）：实例管理页面打开期间，每 3 秒通过本机 Proxmox VE（`pvesh`）读取该实例的实时状态并上报，页面显示「Agent 上报」。
+- 实例实时状态优先通过 PVE API 读取。接口暂时不可用时，面板可以请求在线 Agent 通过本机 `pvesh` 采集备用样本（能力 `instance-stats`）。原生模式不会用整机收发总量补算流量。
 - NAT 端口映射同步（0.9.0 起，能力 `portmap`）：版本变化时拉取该节点全部有效 NAT 端口映射，原子刷新独立 nftables 表 `inet paledove_nat`（IPv4 DNAT + MASQUERADE + 回环）并按需维护 IPv6→IPv4 端口转发监听器。
 - KSM 内存合并（能力 `ksm-v1`）在节点详情的「宿主机状态」中设置。默认由宿主机管理。选择开启或停止扫描后，Agent 在收到签名有效的心跳回复时将 `/sys/kernel/mm/ksm/run` 调整为 1 或 0。停止扫描会保留已合并的内存页，切回宿主机管理会停止写入并保留当前值。如果已有 ksmtuned 管理扫描策略，建议保持宿主机管理模式。页面按 `pages_sharing × 系统页大小` 估算节省的内存，不扣除 KSM 自身开销。
 - 宿主机侧实例流量（0.8.3 起，能力 `public-traffic-v1`）：每次心跳读取受管实例 eth0 / eth1 对应 `veth<vmid>i*` / `tap<vmid>i*` 的公网计数，排除内网通信，无需打开实例页面，也不依赖虚拟机内的 Guest Agent。
   面板会将节点上各 VPC 的完整网段加入排除列表。VPC 专用的 eth2 / net2 不计入日用量或月额度。当公网计数不可用时，挂载 VPC 的实例会暂停公网带宽超标判定，已有临时限速仍会按时恢复。
 - 宿主机命令执行（0.8.0 起，能力 `guest-exec`）：LXC 容器通过 `pct exec` 执行，KVM 虚拟机在 QEMU Guest Agent 离线时通过 SSH 备用通道执行；均在校验 `/etc/pve/local` 中的 `paledove-id` 后才运行。
 - 智能分流依赖修复（0.8.1 起）：安装脚本补齐 `ip`、`iptables`、`wg`；已有宿主机首次启用出口时，Agent 检查并通过系统包管理器补装缺少的依赖。WireGuard 只安装 `wireguard-tools`，不替换内核或使用 `wg-quick` 修改宿主机默认路由。失败配置每分钟重试，包安装失败后 5 分钟内不重复安装；手动补装依赖会在下一轮重试中识别。
+
+## 从旧版 CPU 限制迁移
+
+KVM 和 LXC 的配额与权重统一由面板通过 PVE `cpulimit`、`cpuunits` 管理。新版 Agent 不再移动 QEMU 进程或写入 systemd CPU 属性。
+
+先升级面板，等待旧 Agent 成功拉取一次已签名的空限制列表（旧版约每 30 秒同步），再替换 Agent。旧版创建的 `paledove-vm-<VMID>.scope` 即便已解除限额，进程也可能仍留在原分组。对受影响的虚拟机，在维护窗口通过 PVE 完全关机，核对并重新应用面板限额后再开机。虚拟机内重启不能重建 QEMU 进程。详见[实例访问与网络](../docs/INSTANCE_ACCESS.md)。
 
 ## 生成策略：一次性安装令牌
 
@@ -102,7 +107,6 @@ agent/
     ├── hostinfo/         宿主机状态：/proc 中的 CPU、内存、负载、进程，根分区用量
     ├── pve/              本机 Proxmox VE 检测、配置解析、QEMU PID 与 pvesh 状态查询
     ├── portmap/          NAT 端口映射（nftables inet paledove_nat + IPv6 转发）
-    ├── vmlimits/         虚拟机 CPU 限制（systemd scope）
     ├── upgrade/          自动升级
     ├── nodetest/         节点测试（ICMP / TCP Ping）
     ├── instances/        实例资源上报

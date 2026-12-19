@@ -271,6 +271,8 @@ pub struct PveNicInfo {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PveResources {
+    pub cpu_percent: Option<f64>,
+    pub ksm_shared: Option<i64>,
     pub cpu: PveCpuInfo,
     pub memory: PveMemInfo,
     pub swap: Option<PveMemInfo>,

@@ -18,7 +18,7 @@ use crate::services::models::{
 };
 use crate::services::plan_stock::{change_plan_stock, PlanStockChange};
 use crate::services::serializers::{to_admin_image, to_admin_plan, to_admin_product};
-use crate::services::spec::assert_disk_limits;
+use crate::services::spec::{assert_disk_limits, parse_cpu_settings};
 use crate::services::tasks::{enqueue_task, EnqueueOptions};
 use crate::shared::{
     boot_options, is_nat_type, is_public_ipv4_mode, is_vm_type, IMAGE_ARCHES, IMAGE_PROTOCOLS,
@@ -899,10 +899,8 @@ async fn create_plan(
         .and_then(|v| v.as_str())
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
-    let cpu = obj.get("cpu").and_then(|v| v.as_i64()).unwrap_or(1).clamp(1, 256) as i32;
-    let cpu_allowance = obj.get("cpuAllowance").and_then(|v| v.as_i64()).map(|n| n as i32);
-    let cpu_priority = obj.get("cpuPriority").and_then(|v| v.as_i64()).map(|n| n as i32);
     let vm = is_vm_type(&product.r#type);
+    let (cpu, cpu_allowance, cpu_priority) = parse_cpu_settings(obj, vm, (1, None, None))?;
     let process_limit = if vm {
         None
     } else {
@@ -923,7 +921,7 @@ async fn create_plan(
     let bandwidth_in = obj.get("bandwidthIn").and_then(|v| v.as_i64()).unwrap_or(100).max(0) as i32;
     let bandwidth_out = obj.get("bandwidthOut").and_then(|v| v.as_i64()).unwrap_or(100).max(0) as i32;
     let resource_protection = crate::services::protection::validate(
-        obj.get("resourceProtection"), vm, cpu_allowance,
+        obj.get("resourceProtection"), vm, cpu, cpu_allowance,
         [disk_read, disk_write], [bandwidth_in, bandwidth_out],
     )?;
     let traffic = obj.get("traffic").and_then(|v| v.as_i64()).unwrap_or(0).max(0) as i32;
@@ -1081,17 +1079,9 @@ async fn patch_plan(
     } else {
         cur.description
     };
-    let cpu = obj.get("cpu").and_then(|v| v.as_i64()).map(|n| n as i32).unwrap_or(cur.cpu);
-    let cpu_allowance = if obj.contains_key("cpuAllowance") {
-        obj.get("cpuAllowance").and_then(|v| v.as_i64()).map(|n| n as i32)
-    } else {
-        cur.cpu_allowance
-    };
-    let cpu_priority = if obj.contains_key("cpuPriority") {
-        obj.get("cpuPriority").and_then(|v| v.as_i64()).map(|n| n as i32)
-    } else {
-        cur.cpu_priority
-    };
+    let (cpu, cpu_allowance, cpu_priority) = parse_cpu_settings(
+        obj, vm, (cur.cpu, cur.cpu_allowance, cur.cpu_priority),
+    )?;
     let process_limit = if vm {
         None
     } else if obj.contains_key("processLimit") {
@@ -1114,7 +1104,7 @@ async fn patch_plan(
     let bandwidth_in = obj.get("bandwidthIn").and_then(|v| v.as_i64()).map(|n| n as i32).unwrap_or(cur.bandwidth_in);
     let bandwidth_out = obj.get("bandwidthOut").and_then(|v| v.as_i64()).map(|n| n as i32).unwrap_or(cur.bandwidth_out);
     let resource_protection = crate::services::protection::validate(
-        obj.get("resourceProtection").or(cur.resource_protection.as_ref()), vm, cpu_allowance,
+        obj.get("resourceProtection").or(cur.resource_protection.as_ref()), vm, cpu, cpu_allowance,
         [disk_read, disk_write], [bandwidth_in, bandwidth_out],
     )?;
     let traffic = obj.get("traffic").and_then(|v| v.as_i64()).map(|n| n as i32).unwrap_or(cur.traffic);

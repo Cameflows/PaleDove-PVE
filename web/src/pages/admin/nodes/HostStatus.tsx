@@ -223,8 +223,8 @@ export function HostStatusCard({ node, res }: { node: NodeDTO; res: UseQueryResu
             value={r.trafficSource ?? 'agent'}
             disabled={changeSource.isPending}
             options={[
-              { value: 'agent', label: t('meter.agent'), description: t('meter.agentHint') },
               { value: 'pve', label: t('meter.native'), description: t('meter.nativeHint') },
+              { value: 'agent', label: t('meter.agent'), description: t('meter.agentHint') },
             ]}
             onChange={source => changeSource.mutate(source)}
           />
@@ -242,6 +242,9 @@ export function HostStatusCard({ node, res }: { node: NodeDTO; res: UseQueryResu
               </span>
               {waiting && !ksm?.error && <span className="text-xs text-warning-text">{t('ksm.waiting')}</span>}
             </div>
+            {r.ksmShared != null && (
+              <p className="text-xs text-fg-2 tabular-nums">{t('ksm.shared', { bytes: formatBytes(r.ksmShared) })}</p>
+            )}
             {host?.online && ksm?.supported && (
               <p className="text-xs text-fg-2 tabular-nums">
                 {t('ksm.stats', { bytes: formatBytes(ksm.savedBytes), pages: ksm.pagesSharing, scans: ksm.fullScans })}

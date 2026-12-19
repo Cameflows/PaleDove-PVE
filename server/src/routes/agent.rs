@@ -36,7 +36,7 @@ use crate::services::agent::ipv4_check::{
 use crate::services::agent::ping::{ping_config, ping_targets, save_ping_results};
 use crate::services::agent::{
     consume_agent_install_token, issue_agent_install_token, node_by_agent_token, save_host_report,
-    sign_response, verify_signed_request, vm_limits_text, SignedHeaders, AGENT_REPORT_INTERVAL,
+    sign_response, verify_signed_request, SignedHeaders, AGENT_REPORT_INTERVAL,
 };
 use crate::services::egress::{
     agent_egress_config, egress_version, save_egress_status, ReportedEgressStatus,
@@ -780,8 +780,8 @@ async fn get_vm_limits(
 ) -> Result<Response, AppError> {
     check_rate_limit(&st, "agent-vmlimits", &ctx.0.ip, 10, 60).await?;
     let auth = authenticate(&st, &headers, &method, &uri, &[]).await?;
-    let txt = vm_limits_text(&st, &auth.node).await?;
-    Ok(signed_reply(&auth, txt, "text/plain; charset=utf-8"))
+    // Legacy agents release their own transient limits only on a trusted, empty response.
+    Ok(signed_reply(&auth, String::new(), "text/plain; charset=utf-8"))
 }
 
 async fn get_ping_targets(

@@ -416,7 +416,7 @@ async fn create_node(
                 "pingEnabled", "installAgent", "installFirewall", "enableFirewallRules",
                 "caddyStatus", "caddyAdminPort", "trafficLimit", "trafficResetDay", "trafficMode",
                 "maxInstances", "requireRealName", "imageIds", "enabled", "status", "sortOrder",
-                "createdAt", "updatedAt"
+                "createdAt", "updatedAt", "trafficSource"
             ) VALUES (
                 $1, $2, $3, $4, $5, false,
                 $6, $7, $8, $9, $10, $11,
@@ -427,7 +427,7 @@ async fn create_node(
                 $32, $33, $34, $35,
                 'NONE', $36, $37, $38, $39,
                 $40, $41, $42, $43, 'PENDING', $44,
-                $45, $46
+                $45, $46, 'pve'
             ) RETURNING *"#,
             db_params![
                 name,

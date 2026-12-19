@@ -106,6 +106,14 @@ pub fn instance_drift(
 
     for (k, v) in baseline_config(inst) {
         let mut actual = remote.config.get(&k).cloned();
+        if matches!(k.as_str(), "cpulimit" | "cpuunits") {
+            let numeric = |n: &Value| n.as_f64().or_else(|| n.as_str()?.parse::<f64>().ok());
+            if let (Some(expected), Some(current)) = (numeric(&v), actual.as_ref().and_then(numeric)) {
+                if (expected - current).abs() < 1e-6 {
+                    continue;
+                }
+            }
+        }
         if k == "cpulimit" && actual.is_none() && v.as_i64() == Some(0) {
             actual = Some(json!(0));
         }

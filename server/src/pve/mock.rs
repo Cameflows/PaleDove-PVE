@@ -267,6 +267,8 @@ impl PveApi for MockPveClient {
         let total_mem = 64_i64 * 1024 * 1024 * 1024;
         let used_mem = (total_mem as f64 * rng.gen_range(0.18..0.35)) as i64;
         Ok(PveResources {
+            cpu_percent: Some(12.5),
+            ksm_shared: Some(128 * 1024 * 1024),
             cpu: PveCpuInfo {
                 total: 16,
                 sockets: 1,

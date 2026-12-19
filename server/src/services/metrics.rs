@@ -327,38 +327,38 @@ pub async fn get_live_state(
     }
 
     let native = node.traffic_source == "pve";
-    let via_agent = !native && agent_reports_instances(&state.kv, node.id).await;
-    if via_agent {
-        watch_instance(&state.kv, node.id, &inst.name).await;
-    }
-    let sample = if via_agent {
-        agent_instance_sample(&state.kv, inst.id).await
-    } else {
-        None
-    };
-
-    let (pve_state, now, prev, source) = if let Some((cur, prev_opt)) = sample {
-        let prev = prev_opt.map(|p| {
-            let (prx, ptx) = sum_counters(Some(&p.state), inst.mac_address.as_deref());
-            LastSample {
-                t: p.t,
-                cpu: p.state.cpu.usage,
-                rx: Some(prx),
-                tx: Some(ptx),
+    // Live resource metrics always prefer PVE. The traffic source only
+    // determines which byte counters are eligible for metering.
+    let pve = state.pve.get(&node.to_conn()).await;
+    let (pve_state, now, prev, source) = match pve.get_instance_state(&inst.pve_ref()).await {
+        Ok(st) => {
+            let prev = state
+                .kv
+                .get(&format!("state:prev:{}:{}", inst.id, node.traffic_source))
+                .await
+                .ok()
+                .flatten()
+                .and_then(|s| serde_json::from_str::<LastSample>(&s).ok());
+            (st, Utc::now().timestamp_millis(), prev, "panel")
+        }
+        Err(err) => {
+            // Never fall back to aggregate bytes for native per-NIC billing.
+            if err.status_code < 500 || !agent_reports_instances(&state.kv, node.id).await {
+                return Err(err.into());
             }
-        });
-        (cur.state, cur.t, prev, "agent")
-    } else {
-        let pve = state.pve.get(&node.to_conn()).await;
-        let st = pve.get_instance_state(&inst.pve_ref()).await?;
-        let prev = state
-            .kv
-            .get(&format!("state:prev:{}:{}", inst.id, node.traffic_source))
-            .await
-            .ok()
-            .flatten()
-            .and_then(|s| serde_json::from_str::<LastSample>(&s).ok());
-        (st, Utc::now().timestamp_millis(), prev, "panel")
+            watch_instance(&state.kv, node.id, &inst.name).await;
+            let (cur, prev) = agent_instance_sample(&state.kv, inst.id).await.ok_or(err)?;
+            let prev = prev.map(|p| {
+                let (rx, tx) = sum_counters(Some(&p.state), inst.mac_address.as_deref());
+                LastSample {
+                    t: p.t,
+                    cpu: p.state.cpu.usage,
+                    rx: (!native).then_some(rx),
+                    tx: (!native).then_some(tx),
+                }
+            });
+            (cur.state, cur.t, prev, "agent")
+        }
     };
 
     let cpu_ns = pve_state.cpu.usage;

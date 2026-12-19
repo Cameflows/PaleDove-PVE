@@ -2,39 +2,47 @@
 
 ## 网页控制台
 
-实例详情的「控制台」提供串口与 KVM 图形显示器。串口通过 Incus `POST /1.0/instances/<name>/console` 的 `console` 类型连接，VNC 使用 `vga` 类型，由 noVNC 显示。浏览器只连接面板同源 WebSocket，面板校验登录、实例归属、封禁 / 挂牌状态与 Origin，再通过固定服务端指纹的 Incus 连接转发数据。只读 API 令牌不能连接控制台。
+实例详情支持串口和 KVM 图形控制台。面板通过 PVE 的 `termproxy` 或 `vncproxy` 获取临时连接，再用 `vncwebsocket` 转发。无需在实例内运行 QEMU Guest Agent。串口需要镜像配置登录服务，例如 `serial-getty@ttyS0.service`。图形控制台通过 noVNC 查看固件、引导和恢复环境。
 
-控制台无需虚拟机内的 incus-agent。VNC 支持查看固件、引导和恢复环境，串口需要镜像内配置登录服务，例如使用 systemd 的镜像启用 `serial-getty@ttyS0.service`，并按发行版配置内核 `console=ttyS0` 参数。串口登录与图形系统登录使用系统账号密码；关闭网页只分离控制台，不关闭虚拟机。30 分钟没有输入会断开连接，可在页面重新连接。
+反向代理需允许实例控制台的 WebSocket Upgrade，保留原 Host / Origin。无需向访客开放宿主机 VNC 端口。
 
-反向代理需允许 `/api/instances/*/console` 与 `/api/admin/instances/*/console` 的 WebSocket Upgrade，保持原 Host / Origin；无需开放宿主机 VNC 端口。Incus 版本需支持 `console` 和 `console_vga_type` API 扩展。mock 节点只模拟文本控制台，不模拟 VNC 图形显示。
+## PVE 原生 CPU、磁盘与内存合并
+
+- **CPU 配额** 使用 PVE 的 `cpulimit`。设置 1–100 的整数百分比，写入值为分配核数 × 百分比 ÷ 100。1 核 1% 写入 0.01，2 核 25% 写入 0.5，2 核 100% 写入 2。留空写入 0，表示取消额外硬限制。KVM 的限额不能超过 128 核。配额限制总 CPU 时间，不绑定物理核。
+- **CPU 优先级** 使用 `cpuunits`。面板优先级 0 对应 1，1–10 对应 10–100，留空写入 100。它影响 CPU 竞争时的相对分配。修改配额和权重不会重写网卡和磁盘。单独改核数时，PVE 可能要求重新开机。
+- **自动防护** 由面板采样判断持续超限及恢复时间，实际限制通过 PVE 写入。CPU 防护与基础配额取更严格值，恢复时按当前套餐或实例配置重新计算。套餐修改不追溯覆盖已有实例。
+- **磁盘与带宽** KVM 磁盘按方向配置 `mbps_rd`、`mbps_wr` 或 `iops_rd`、`iops_wr`。LXC API 不支持这些字段。KVM 和 LXC 的带宽通过网卡 `rate` 设置，按上下行非零上限中的较小值换算为 MB/s，每张卡分别限速。
+- **内存合并** 节点状态从 PVE 的 `ksm.shared` 读取共享字节数。实例管理页可设置 KVM 的 `allow-ksm`，缺省按 PVE 默认允许合并。设置仅写入该虚拟机的 PVE 配置，需要支持该选项的 PVE 版本、宿主机开启 KSM 和完全关机后重新开机。重装或快照回滚后请复核此项。整机开关由宿主机管理，也可选用 Agent。多租户环境应评估共享内存页的隔离风险。
+
+面板令牌需要对应实例的 `VM.Audit`、`VM.Config.CPU` 等权限。参见 [qm](https://pve.proxmox.com/pve-docs/qm.1.html)、[pct](https://pve.proxmox.com/pve-docs/pct.1.html) 和 [PVE API Viewer](https://pve.proxmox.com/pve-docs/api-viewer/)。旧版 Agent 曾调整过 QEMU 进程分组，升级步骤见[迁移说明](../agent/README.md#从旧版-cpu-限制迁移)。
 
 ## IPv6 分配
 
 在支持 IPv6 的宿主机设置：
 
 1. 地址池，例如 `2001:db8::/48`（文档示例地址，生产环境换为上游实际分配并路由到此宿主机的网段）。
-2. routed 父接口，例如 `eth0`，并按 Incus routed NIC 要求启用 IPv6 转发及代理 NDP。
+2. 用于 IPv6 的 PVE 网桥，例如 `vmbr1`，按实际拓扑配置路由、转发和 NDP。
 3. 每份前缀长度，例如 `64`。默认 `128` 为单地址，与原有配置兼容。
 
 套餐的 IPv6 数量表示分配份数，每份独占一个网段。分配器跳过首个子网，避开数据库内已有地址与网段，在节点分配锁和事务内预留；删除实例会释放分配。节点前缀设置仅影响新分配，现有实例与迁移回滚保留已有分配。迁往不同地址池时重新分配主地址和网段。
 
-Incus `eth1` routed NIC 的 `ipv6.address` 配置主地址，`ipv6.routes` 配置整个独占网段；容器由 Incus 配置主地址，KVM 由 cloud-init 按 MAC 匹配网卡配置主地址 `/128` 与 `fe80::1` 默认路由。用户可在实例内增加分配网段中的地址，或自行配置进一步路由。修改系统网络前保留控制台入口。
+IPv6 使用 `net1`。LXC 在网卡配置中指定 IPv6 地址，KVM 通过 Cloud-Init 的 `ipconfig1` 下发。修改网络前请核对网桥、前缀和网关，保留控制台入口。
 
 上游必须支持整段路由到宿主机；面板分配不会使未授权或上游未路由的网段变得可达。普通公网接口 `/64` 的 SLAAC / NDP 接入不能直接等同于上游路由前缀委派。
 
 ## PVE 原生网卡计费
 
-在「宿主机 → 概览 → 宿主机状态 → 实例流量计费来源」选择「PVE 网卡计费」。面板 Worker 通过 PVE API 读取完整 KVM 状态，无需宿主机 Agent 或虚拟机内的 Guest Agent。原有节点默认保持 Agent 公网计费，切换来源会保留日用量和周期用量，首个样本仅建立基线。
+新建节点默认使用 PVE 网卡计费。原有节点保留已选来源，可在「宿主机 → 概览 → 宿主机状态 → 实例流量计费来源」中切换。切换保留日用量和周期用量，首个样本仅建立基线。
 
-面板只统计本实例 net0 和 net1 对应的 tap 网卡。VPC 专用的 net2 不占流量额度，也不会触发带宽防护。通过 net0 或 net1 传输的私网流量仍会计入。需要按对端 IP 排除私网、宿主机和同节点通信时，请选择 Agent 公网计费。
+面板优先读取 KVM 的 `qemu?full=1` 网卡计数。LXC 或缺少逐卡数据的 KVM 使用节点的 [`GET /nodes/{node}/netstat`](https://pve.proxmox.com/pve-docs/api-viewer/#/nodes/{node}/netstat)，令牌需要节点上的 `Sys.Audit` 权限。以上均不依赖宿主机 Agent 或实例内的 Guest Agent。
 
-标准 LXC 接口通常只提供整机收发量。缺少逐网卡明细或无法确认实例归属时，原生模式暂停该实例的计费和新带宽限制，节点页面显示受影响的实例编号。已有临时限制仍按规则恢复。采样间销毁的网卡可能丢失最后一段用量。
+只统计本实例 `net0` 和 `net1` 对应的 tap 或 veth。VPC 专用的 `net2` 不占流量额度，也不会触发带宽防护。**经 net0 或 net1 的私网流量仍计入**。如需按对端地址排除私网、宿主机及同节点通信，选择 Agent 公网计费。
+
+缺少逐网卡明细或无法确认实例归属时，原生模式暂停该实例的计费和新带宽限制，节点页显示受影响的实例编号。已有临时限制在可以确认归属并写入配置时按规则恢复。采样间销毁的网卡可能丢失最后一段用量。
 
 ## Agent 公网流量与命令
 
-宿主机 Agent 0.8.0 起提供 `host-traffic` 和 `guest-exec` 能力，仍为独立的 Go 二进制，不要求在虚拟机中安装面板 Agent。
-
-**Agent 0.8.3 起只累计公网通信**，使用签名心跳中的 `public-traffic-v1` 能力和 `public-v1` 样本口径。通过本机 Incus 找到 eth0 / eth1 的宿主机 veth / tap，在 nftables 的 netdev ingress / egress 上分别按远端目标 / 来源地址计数；容器、NAT 虚拟机和独立 IPv4 / IPv6 虚拟机共用同一口径，不要求虚拟机内运行 incus-agent。
+选择 Agent 模式后，面板通过签名心跳中的 `public-traffic-v1` 能力和 `public-v1` 样本统计公网通信。Agent 在宿主机的 veth / tap 上通过 nftables 按远端地址计数，不要求虚拟机内运行 QEMU Guest Agent。
 
 以下通信不消耗流量额度：
 
@@ -42,19 +50,19 @@ Incus `eth1` routed NIC 的 `ipv6.address` 配置主地址，`ipv6.routes` 配�
 - 宿主机自身地址、节点 NAT 网段、节点分配的 IPv6 网段，以及同节点已知实例的私网 / 公网地址和路由网段。
 - VPC 网卡 eth2 / vpc0，及实例内部的 docker0、其他虚拟网卡。
 
-只管理自有的 `netdev paledove_traffic` 表，规则仅计数，不添加丢包或放行规则，不修改 Incus、防火墙与出口转发规则。排除地址集合原子更新，保留已存在的命名计数器。面板在同一事务中更新计数基线、周期用量和每日汇总，四种计费方向及超额处理均使用该公网用量。首次从旧来源切换只建立新基线，周期重置保留基线；Agent 重启沿用内核计数，宿主机重启 / 网卡重建 / 计数表重建通过独立代次处理。
+只管理自有的 `netdev paledove_traffic` 表，规则仅计数，不添加丢包或放行规则，不修改 PVE、防火墙与出口转发规则。排除地址集合原子更新，保留已存在的命名计数器。面板在同一事务中更新计数基线、周期用量和每日汇总，四种计费方向及超额处理均使用该公网用量。首次从旧来源切换只建立新基线，周期重置保留基线；Agent 重启沿用内核计数，宿主机重启 / 网卡重建 / 计数表重建通过独立代次处理。
 
 宿主机需 **Linux 5.16+、nftables 1.0.1+**（建议 Debian 12 / Ubuntu 24.04 或使用较新内核），Agent 安装脚本会补装 `nftables`。仅自动升级二进制的旧宿主机需要补装依赖，例如 Debian / Ubuntu 执行 `apt-get update && apt-get install -y nftables`，或重新执行 Agent 安装脚本。不需要启用 nftables 系统服务，不要用默认 nftables 配置刷新全部防火墙。
 
-**旧 Agent、缺少依赖、内核不支持或采集失败时暂停累计计费用量，不回退到 Incus 或 sysfs 的整张网卡总量**；管理后台的宿主机状态显示暂停原因，Agent 日志记录错误。Agent 暂时离线期间，内核中仍存在的计数器继续累计，恢复后补算；已销毁网卡最后一段未采集流量无法恢复。监控网速仍可展示主网卡总收发量，不能用它直接推算计费用量。
+**旧 Agent、缺少依赖、内核不支持或采集失败时暂停累计计费用量，不回退到 PVE 或 sysfs 的整张网卡总量**；管理后台的宿主机状态显示暂停原因，Agent 日志记录错误。Agent 暂时离线期间，内核中仍存在的计数器继续累计，恢复后补算；已销毁网卡最后一段未采集流量无法恢复。监控网速仍可展示主网卡总收发量，不能用它直接推算计费用量。
 
 此口径依据实例网卡上的远端 IP。Caddy、用户态 IPv6 到 IPv4 转发、SOCKS / HTTP 中转等若将远端转换为宿主机或私网地址，相应内部链路不计费；不从无法区分内外网的链路补算公网量。历史数据只有总字节数，无法可靠拆出此前的内网用量，因此升级不会自动清空或重写历史账目。
 
-命令正常优先使用 Incus exec。仅当错误表明虚拟机 incus-agent 不可用，才创建有期限的 SSH 任务：
+LXC 由宿主机 Agent 通过 `pct exec` 执行命令。KVM 优先使用 PVE 的 QEMU Guest Agent 接口。接口提示 Guest Agent 不可用时，宿主机 Agent 可以执行有期限的 SSH 任务。
 
 1. 面板检查实例及宿主机在线能力，选用实例内网 IPv4、独立 IPv4 或已分配的公网 IPv6。
 2. 使用 HMAC 签名回复向当前宿主机下发任务。Redis 中的命令、密码及结果使用应用密钥加密，不把密码放进系统进程参数。
-3. 宿主机再次通过本机 Incus 核对实例类型、运行状态和面板 ID，以保存的 root 密码连接 SSH 22 端口。SSH 主机密钥按项目、实例 UUID 与面板记录的重装时间保存在 `/var/lib/paledove/guest-known-hosts/`，首次信任，之后拒绝变化。
+3. 宿主机再次核对 PVE 实例和面板 ID，以保存的 root 密码连接 SSH 22 端口。SSH 主机密钥按项目、实例 UUID 与面板记录的重装时间保存在 `/var/lib/paledove/guest-known-hosts/`，首次信任，之后拒绝变化。
 4. 任务受截止时间和命令超时限制，回传失败时在当前 Agent 进程内重传缓存结果，避免重复执行。面板仅在命令成功后更新保存的密码。
 
 如需手动补齐宿主机依赖：Debian / Ubuntu 安装 `openssh-client`，RHEL 系安装 `openssh-clients`。Agent 自升级只替换二进制，不安装系统软件；旧宿主机可重新运行 Agent 安装脚本或手动安装该依赖。

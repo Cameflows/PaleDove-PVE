@@ -286,7 +286,7 @@ function PlanEditor({ plan, productId }: { plan?: AdminPlanDTO; productId?: numb
 
       <Block title={t('plans.section.limits')} description={t('plans.section.limitsDesc')}>
         <div className={GRID}>
-          <LimitFields value={f.limits} onChange={(limits) => setF({ ...f, limits })} type={type} />
+          <LimitFields cores={f.cpu} value={f.limits} onChange={(limits) => setF({ ...f, limits })} type={type} />
         </div>
       </Block>
 

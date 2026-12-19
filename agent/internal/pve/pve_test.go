@@ -71,13 +71,10 @@ func TestDetectAndGuestState(t *testing.T) {
 	dir := t.TempDir()
 	os.MkdirAll(filepath.Join(dir, "lxc"), 0o755)
 	os.MkdirAll(filepath.Join(dir, "qemu-server"), 0o755)
-	os.MkdirAll(filepath.Join(dir, "run"), 0o755)
 	os.WriteFile(filepath.Join(dir, "lxc", "101.conf"), []byte("#paledove-id: 7\nnet0: name=eth0,ip=10.88.0.5/16\n"), 0o644)
-	os.WriteFile(filepath.Join(dir, "run", "102.pid"), []byte("54321\n"), 0o644)
 
 	c := New()
 	c.EtcPveLocal = dir
-	c.RunQemuDir = filepath.Join(dir, "run")
 	c.Run = func(_ context.Context, name string, args ...string) ([]byte, error) {
 		if name == "pveversion" {
 			return []byte("pve-manager/8.2.4/faa83925c9641325 (running kernel: 6.8.8-2-pve)\n"), nil
@@ -91,10 +88,6 @@ func TestDetectAndGuestState(t *testing.T) {
 	info := c.Detect()
 	if !info.Available || info.Version != "8.2.4" {
 		t.Fatalf("unexpected detect info: %+v", info)
-	}
-	pid, err := c.QemuPID(102)
-	if err != nil || pid != 54321 {
-		t.Fatalf("expected pid 54321, got %d err %v", pid, err)
 	}
 	entries, err := c.ListConfigs()
 	if err != nil || len(entries) != 1 || entries[0].VMID != 101 {

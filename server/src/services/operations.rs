@@ -561,7 +561,8 @@ async fn handle_task(
             }
             pve.restore_snapshot(&rf, &snap.name).await?;
             // Re-apply current panel limits/network config after snapshot rollback
-            if let Ok(fresh) = load_full_instance(state, full.inst.id).await {
+            {
+                let fresh = load_full_instance(state, full.inst.id).await?;
                 let (mut set, del) = split_pve_config(build_limits_config(&fresh.inst));
                 if let Ok(primary) = build_primary_net(&fresh.inst, &fresh.node, fresh.ip_address.as_ref()) {
                     set.insert("net0".to_string(), json!(primary.net0));
@@ -575,9 +576,7 @@ async fn handle_task(
                         set.insert("ipconfig1".to_string(), json!(ip1));
                     }
                 }
-                if let Err(e) = pve.update_config(&rf, set, &del).await {
-                    tracing::warn!("snapshot restore #{}: failed to reapply limits: {}", full.inst.id, e.message);
-                }
+                pve.update_config(&rf, set, &del).await?;
             }
             if was_running {
                 pve.set_state(&rf, "start", false, 30).await?;
@@ -676,7 +675,18 @@ async fn handle_task(
             let fresh = load_full_instance(state, full.inst.id).await?;
             let rf = fresh.inst.pve_ref();
             let remote = pve.get_instance(&rf).await?;
+            crate::services::spec::verify_pve_guest(&fresh.inst, &remote)?;
             let (mut set, del) = split_pve_config(build_limits_config(&fresh.inst));
+            if let Some(digest) = remote.config.get("digest") {
+                set.insert("digest".into(), digest.clone());
+            }
+            if payload.get("cpuOnly") == Some(&Value::Bool(true)) {
+                let cores = payload.get("updateCores") == Some(&Value::Bool(true));
+                set.retain(|key, _| matches!(key.as_str(), "cpulimit" | "cpuunits" | "digest")
+                    || (cores && key == "cores"));
+                pve.update_config(&rf, set, &[]).await?;
+                return Ok(());
+            }
             let primary = build_primary_net(&fresh.inst, &fresh.node, fresh.ip_address.as_ref())?;
             set.insert("net0".to_string(), json!(primary.net0));
             if let Some(ip0) = primary.ipconfig0 {

@@ -2,7 +2,7 @@ import { useMutation, useQueryClient } from '@tanstack/react-query';
 import { ChevronDown, ChevronsUpDown, ExternalLink, Languages, LogOut, Moon, PanelLeft, Plus, Search, Settings, Shield, Sun, UserRound, Wallet } from 'lucide-react';
 import { Suspense, useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import { Link, NavLink, Outlet, useLocation, useNavigate } from 'react-router';
-import { DEFAULT_THEME_SHORT, LOCALE_NAMES, LOCALES, type Locale, type MeDTO, type PublicConfigDTO } from '../shared/index';
+import { LOCALE_NAMES, LOCALES, type Locale, type MeDTO, type PublicConfigDTO } from '../shared/index';
 import { hasStoredLocale, useI18n, type MessageKey } from '@/i18n';
 import { api } from '@/lib/api';
 import { cn } from '@/lib/cn';
@@ -94,13 +94,9 @@ export function ThemeMenu({ className }: { className?: string }) {
   );
 }
 
-function BuiltinSafeModeBanner({ cfg }: { cfg?: PublicConfigDTO }) {
+function BuiltinSafeModeBanner() {
   const { t } = useI18n();
-  const hasCustom = !!cfg && (
-    cfg.theme !== DEFAULT_THEME_SHORT
-    || Object.values(cfg.areaThemes ?? {}).some((s) => s !== DEFAULT_THEME_SHORT)
-  );
-  if (!hasCustom || !isBuiltinBypass()) return null;
+  if (!isBuiltinBypass()) return null;
   const exitSafeMode = () => {
     const url = new URL(window.location.href);
     url.searchParams.set('__builtin', '0');
@@ -407,8 +403,9 @@ export function AppShell({ nav, area }: { nav: NavGroup[]; area: 'user' | 'admin
     window.scrollTo({ top: 0 });
   }, [location.pathname]);
   useEffect(() => {
-    if (cfg?.siteName) document.title = area === 'admin' ? t('shell.adminTitle', { site: cfg.siteName }) : cfg.siteName;
-  }, [cfg?.siteName, area, t]);
+    const title = (!isBuiltinBypass() && cfg?.customTitle) || cfg?.siteName;
+    if (title) document.title = area === 'admin' ? t('shell.adminTitle', { site: title }) : title;
+  }, [cfg?.siteName, cfg?.customTitle, area, t]);
   // 未在本机选择过语言时，沿用账户中保存的语言偏好
   useEffect(() => {
     if (me?.locale && !hasStoredLocale() && me.locale !== locale && (LOCALES as readonly string[]).includes(me.locale)) {
@@ -521,7 +518,7 @@ export function AppShell({ nav, area }: { nav: NavGroup[]; area: 'user' | 'admin
             ref={headerRef}
             className={cn('pd-navbar sticky top-0 z-20 shrink-0 border-b bg-bg/95 transition-colors', scrolled ? 'border-line' : 'border-transparent')}
           >
-            <BuiltinSafeModeBanner cfg={cfg} />
+            <BuiltinSafeModeBanner />
             <ImpersonationBanner me={me} />
             <div className="flex h-14 items-center gap-2 px-3 sm:px-4">
               <button className={cn(iconBtn, 'lg:hidden')} onClick={() => setMobileOpen(true)} aria-label={t('shell.openMenu')}>

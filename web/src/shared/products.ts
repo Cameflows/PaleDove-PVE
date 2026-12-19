@@ -89,14 +89,14 @@ export function bootOptions(raw: unknown): BootOptions {
 
 // ───────── 资源限制 ─────────
 
-/** CPU 优先级（limits.cpu.priority）取值 0~10，10 为默认（最高） */
+/** PVE CPU 调度权重，面板优先级 0~10，10 为默认（cpuunits=100） */
 export const CPU_PRIORITY_MAX = 10;
 
 /** 进程数限制的下限：太小会导致系统无法启动 */
 export const PROCESS_LIMIT_MIN = 64;
 
 /**
- * 宿主机 Agent 的上报协议版本：2 起支持限制虚拟机的 CPU 配额与优先级；3 起为 Go 版，上报完整的宿主机状态。
+ * 宿主机 Agent 的上报协议版本，3 起为 Go 版，上报完整的宿主机状态。
  * 低于此版本时面板提示升级（重新安装）。
  */
 export const HOST_AGENT_VERSION = 3;

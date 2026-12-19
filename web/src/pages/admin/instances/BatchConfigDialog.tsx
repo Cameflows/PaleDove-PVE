@@ -1,6 +1,6 @@
 import { ChevronDown } from 'lucide-react';
 import { useState, type ReactNode } from 'react';
-import { CPU_PRIORITY_MAX, PROCESS_LIMIT_MIN, type AdminInstanceDTO } from '../../../shared/index';
+import { CPU_PRIORITY_MAX, isVmType, type AdminInstanceDTO } from '../../../shared/index';
 import type { DiskUnit } from '@/components/resource-limits';
 import { Button } from '@/components/ui/button';
 import { Modal } from '@/components/ui/dialog';
@@ -18,14 +18,14 @@ const KEEP = 'keep';
 /** 数值字段：留空不修改 */
 const NUMBERS = ['cpu', 'memory', 'swap', 'disk', 'bandwidthIn', 'bandwidthOut', 'traffic', 'throttleRate', 'portLimit', 'siteLimit', 'snapshotLimit'] as const;
 /** 可取消的字段：勾选后提交 null（不限 / 默认 / 不开放） */
-const NULLABLE = ['cpuAllowance', 'cpuPriority', 'processLimit', 'trafficResetPrice'] as const;
+const NULLABLE = ['cpuAllowance', 'cpuPriority', 'trafficResetPrice'] as const;
 type NumKey = (typeof NUMBERS)[number] | (typeof NULLABLE)[number] | 'price' | 'diskRead' | 'diskWrite';
 
 /** 分组与其包含的提交字段（用于统计每组已修改的项目数） */
 const SECTIONS = ['batch.section.spec', 'batch.section.limits', 'batch.section.network', 'batch.section.quota', 'batch.section.billing'] as const;
 const SECTION_FIELDS: Record<(typeof SECTIONS)[number], string[]> = {
   'batch.section.spec': ['cpu', 'memory', 'swap', 'disk'],
-  'batch.section.limits': ['cpuAllowance', 'cpuPriority', 'processLimit', 'diskRead', 'diskWrite'],
+  'batch.section.limits': ['cpuAllowance', 'cpuPriority', 'diskRead', 'diskWrite'],
   'batch.section.network': ['bandwidthIn', 'bandwidthOut', 'traffic', 'trafficMode', 'overLimitAction', 'throttleRate'],
   'batch.section.quota': ['portLimit', 'siteLimit', 'snapshotLimit'],
   'batch.section.billing': ['price', 'autoRenew', 'trafficResetPrice'],
@@ -46,7 +46,6 @@ function currentHints(c: AdminInstanceDTO | undefined, t: TFunction, currency: s
     disk: String(c.disk),
     cpuAllowance: or(c.cpuAllowance, t('common.unlimited')),
     cpuPriority: or(c.cpuPriority, t('limits.default')),
-    processLimit: or(c.processLimit, t('common.unlimited')),
     diskRead: disk(c.diskRead, c.diskReadIops),
     diskWrite: disk(c.diskWrite, c.diskWriteIops),
     bandwidthIn: String(c.bandwidthIn),
@@ -237,9 +236,12 @@ export function BatchConfigDialog({
           <>
             {nullable('cpuAllowance', 'plans.cpuAllowance', 'common.unlimited', { suffix: '%', min: 1, max: 100 })}
             {nullable('cpuPriority', 'limits.cpuPriority', 'limits.default', { suffix: `/ ${CPU_PRIORITY_MAX}`, max: CPU_PRIORITY_MAX })}
-            {nullable('processLimit', 'limits.processLimit', 'common.unlimited', { suffix: t('limits.unitProcess'), min: PROCESS_LIMIT_MIN })}
-            {disk('diskRead', 'limits.diskReadLimit')}
-            {disk('diskWrite', 'limits.diskWriteLimit')}
+            <p className="col-span-full text-xs text-fg-3">{t('plans.cpuAllowanceHint')}</p>
+            {(!current || isVmType(current.type)) && <>
+              {disk('diskRead', 'limits.diskReadLimit')}
+              {disk('diskWrite', 'limits.diskWriteLimit')}
+            </>}
+            {(!current || !isVmType(current.type)) && <p className="col-span-full text-xs text-fg-3">{t('limits.lxcHint')}</p>}
           </>,
         )}
         {section(

@@ -74,6 +74,10 @@ where
     LOCALE_CTX.scope(state, fut).await
 }
 
+pub fn with_locale_sync<T>(locale: LocaleState, f: impl FnOnce() -> T) -> T {
+    LOCALE_CTX.sync_scope(Arc::new(RwLock::new(locale)), f)
+}
+
 pub fn current_locale() -> Locale {
     LOCALE_CTX
         .try_with(|s| s.read().map(|g| g.locale).unwrap_or(Locale::DEFAULT))

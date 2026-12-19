@@ -42,6 +42,7 @@ fn bandwidth([rx, tx]: [i32; 2]) -> i32 {
 pub fn validate(
     raw: Option<&Value>,
     vm: bool,
+    cores: i32,
     allowance: Option<i32>,
     disk: [i32; 2],
     net: [i32; 2],
@@ -63,6 +64,9 @@ pub fn validate(
     if let Some(r) = rules.cpu {
         if r.limit > 100 {
             return Err(invalid());
+        }
+        if vm && r.enabled && cpu_limit_value(cores, Some(r.limit)) > 128.0 {
+            return Err(AppError::bad_request(t("limits.qemuCpu")));
         }
         if r.enabled
             && (r.limit >= r.threshold || r.limit >= allowance.filter(|v| *v > 0).unwrap_or(100))
@@ -562,13 +566,15 @@ mod tests {
 
     #[test]
     fn unsupported_or_ineffective_rules_are_rejected() {
+        assert!(validate(Some(&json!({"cpu":rule(60)})), true, 256, None, [0; 2], [0; 2]).is_err());
         let disk = json!({"disk":rule(5)});
-        assert!(validate(Some(&disk), false, None, [20, 20], [0, 0]).is_err());
-        assert!(validate(Some(&disk), true, None, [0, 0], [0, 0]).is_err());
-        assert!(validate(Some(&disk), true, None, [10, 0], [0, 0]).is_ok());
+        assert!(validate(Some(&disk), false, 2, None, [20, 20], [0, 0]).is_err());
+        assert!(validate(Some(&disk), true, 2, None, [0, 0], [0, 0]).is_err());
+        assert!(validate(Some(&disk), true, 2, None, [10, 0], [0, 0]).is_ok());
         assert!(validate(
             Some(&json!({"network":rule(10)})),
             true,
+            2,
             None,
             [0, 0],
             [10, 100]
@@ -577,6 +583,7 @@ mod tests {
         assert!(validate(
             Some(&json!({"cpu":rule(20)})),
             true,
+            2,
             Some(15),
             [0, 0],
             [0, 0]
@@ -585,6 +592,7 @@ mod tests {
         assert!(validate(
             Some(&json!({"cpu":{"enabled":true}})),
             true,
+            2,
             None,
             [0, 0],
             [0, 0]

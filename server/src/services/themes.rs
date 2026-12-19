@@ -298,6 +298,7 @@ pub struct ThemeManifest {
 #[serde(rename_all = "camelCase")]
 pub struct ThemeAreaRouteRule {
     pub theme: String,
+    pub entry: String,
     pub routes: Vec<String>,
     pub exclude_routes: Vec<String>,
 }
@@ -313,7 +314,69 @@ pub struct InstalledThemeDisk {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct BuiltinAppearance {
+    #[serde(default)]
+    pub accent: String,
+    pub radius: Option<u8>,
+    #[serde(default)]
+    pub areas: Vec<String>,
+}
+
+impl BuiltinAppearance {
+    fn valid(&self) -> bool {
+        (self.accent.is_empty() || (self.accent.len() == 7 && valid_color(&self.accent)))
+            && self.radius.is_none_or(|n| n <= 20)
+            && self.areas.len() <= THEME_AREAS.len()
+            && self.areas.iter().all(|a| THEME_AREAS.contains(&a.as_str()))
+            && (!self.areas.is_empty() || (self.accent.is_empty() && self.radius.is_none()))
+    }
+
+    fn css(&self) -> String {
+        if !self.valid() || (self.accent.is_empty() && self.radius.is_none()) {
+            return String::new();
+        }
+        let selectors = self.areas.iter()
+            .map(|a| format!(r#":root[data-pd-theme="default"][data-pd-area="{a}"]"#))
+            .collect::<Vec<_>>().join(",");
+        let mut css = String::new();
+        if let Some(n) = self.radius {
+            css.push_str(&format!("--pd-radius:{n}px;"));
+        }
+        let color = self.accent.as_str();
+        if !color.is_empty() {
+            let channel = |i| {
+                let c = u8::from_str_radix(&color[i..i+2], 16).unwrap_or(0) as f64 / 255.;
+                if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+            };
+            let light = 0.2126 * channel(1) + 0.7152 * channel(3) + 0.0722 * channel(5) > 0.179;
+            let (fg, hover) = if light { ("#000", "#fff") } else { ("#fff", "#000") };
+            css.push_str(&format!(
+                "--primary:{color};--primary-fg:{fg};--primary-hover:color-mix(in srgb,{color} 88%,{hover});\
+                 --primary-soft:color-mix(in srgb,{color} 12%,var(--surface));\
+                 --primary-text:color-mix(in srgb,{color} 52%,var(--fg));\
+                 --focus:{color};--ring:color-mix(in srgb,{color} 25%,transparent);"
+            ));
+        }
+        format!("{selectors}{{{css}}}")
+    }
+}
+
+pub async fn save_appearance(state: &AppState, appearance: BuiltinAppearance) -> Result<Value, AppError> {
+    if !appearance.valid() {
+        return Err(AppError::bad_request(t("err.badRequest")));
+    }
+    state.kv.with_app_lock("themes", 30_000, || async {
+        let patch = json!({ "appearance": appearance });
+        state.settings.set_setting("themes", patch.clone()).await.map_err(AppError::internal)?;
+        Ok(patch)
+    }).await
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ThemeStateSettings {
+    #[serde(default)]
+    pub appearance: BuiltinAppearance,
     #[serde(default = "default_theme_short")]
     pub active: String,
     #[serde(default)]
@@ -338,7 +401,7 @@ fn default_theme_short() -> String {
     DEFAULT_THEME_SHORT.to_string()
 }
 
-type DiskCache = RwLock<Option<(HashMap<String, InstalledThemeDisk>, Instant)>>;
+type DiskCache = RwLock<Option<(PathBuf, HashMap<String, InstalledThemeDisk>, Instant)>>;
 static DISK_CACHE: OnceLock<Arc<DiskCache>> = OnceLock::new();
 
 fn disk_cache() -> &'static Arc<DiskCache> {
@@ -355,7 +418,7 @@ fn normalize_relative_asset_path(raw: &str) -> Option<String> {
         s = rest.to_string();
     }
     let s = s.trim_start_matches('/');
-    if s.is_empty() || s.contains('\0') {
+    if s.is_empty() || s.contains(':') || s.contains('\0') {
         return None;
     }
     let parts: Vec<&str> = s.split('/').collect();
@@ -363,6 +426,11 @@ fn normalize_relative_asset_path(raw: &str) -> Option<String> {
         return None;
     }
     Some(parts.join("/"))
+}
+
+pub fn valid_color(s: &str) -> bool {
+    s.is_empty() || (s.starts_with('#') && matches!(s.len(), 4 | 5 | 7 | 9)
+        && s[1..].bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
 fn valid_i18n_required(v: &Value) -> bool {
@@ -556,25 +624,13 @@ async fn read_theme_directory(dir: &Path, expected_folder: &str) -> Option<Insta
         if !manifest.short.eq_ignore_ascii_case(expected_folder) {
             return None;
         }
-        let idx_meta = fs::symlink_metadata(dir.join("dist").join("index.html"))
-            .await
-            .ok()?;
-        if !idx_meta.is_file() {
-            return None;
-        }
+        checked_file(dir, "dist/index.html").await?;
         let mut entries = HashMap::new();
         if let Some(ref raw_entries) = manifest.entries {
-            for &area in THEME_AREAS {
-                if let Some(raw_e) = raw_entries.get(area) {
-                    if let Some(rel) = normalize_relative_asset_path(raw_e) {
-                        if fs::symlink_metadata(dir.join(&rel))
-                            .await
-                            .is_ok_and(|m| m.is_file())
-                        {
-                            entries.insert(area.to_string(), rel);
-                        }
-                    }
-                }
+            for (area, path) in raw_entries {
+                let rel = normalize_relative_asset_path(path)?;
+                checked_file(dir, &rel).await?;
+                entries.insert(area.to_string(), rel);
             }
         }
         let dedup_areas: Vec<String> = match manifest.areas.take() {
@@ -609,8 +665,8 @@ pub async fn get_installed_themes_map(
     fresh: bool,
 ) -> HashMap<String, InstalledThemeDisk> {
     if !fresh {
-        if let Some((map, at)) = disk_cache().read().await.as_ref() {
-            if at.elapsed() < DISK_CACHE_TTL {
+        if let Some((root, map, at)) = disk_cache().read().await.as_ref() {
+            if *root == state.config.theme_directory && at.elapsed() < DISK_CACHE_TTL {
                 return map.clone();
             }
         }
@@ -630,7 +686,7 @@ pub async fn get_installed_themes_map(
             }
         }
     }
-    *disk_cache().write().await = Some((map.clone(), Instant::now()));
+    *disk_cache().write().await = Some((root.clone(), map.clone(), Instant::now()));
     map
 }
 
@@ -803,7 +859,10 @@ fn merge_theme_managed_values(
         return (values, public_values);
     };
     if cfg.r#type.as_deref().unwrap_or("managed") != "managed" {
-        return (values, public_values);
+        if let Some(saved) = stored {
+            values.extend(saved.clone());
+        }
+        return (values.clone(), values);
     }
     let fields: Vec<ThemeManagedField> = cfg
         .data
@@ -907,8 +966,12 @@ pub struct ActiveThemeRuntime {
 }
 
 pub async fn get_active_theme_runtime(state: &AppState) -> ActiveThemeRuntime {
-    let ts = load_theme_state(state, false).await;
-    let installed = get_installed_themes_map(state, false).await;
+    theme_runtime(state, false).await
+}
+
+async fn theme_runtime(state: &AppState, fresh: bool) -> ActiveThemeRuntime {
+    let ts = load_theme_state(state, fresh).await;
+    let installed = get_installed_themes_map(state, fresh).await;
     let disk = if ts.active != DEFAULT_THEME_SHORT {
         installed.get(&ts.active).cloned()
     } else {
@@ -953,6 +1016,8 @@ pub async fn get_active_theme_runtime(state: &AppState) -> ActiveThemeRuntime {
                 area.to_string(),
                 ThemeAreaRouteRule {
                     theme: td.short.clone(),
+                    entry: td.manifest.entries.as_ref().and_then(|e| e.get(area)).cloned()
+                        .unwrap_or_else(|| "dist/index.html".to_string()),
                     routes: td.manifest.routes.clone().unwrap_or_default(),
                     exclude_routes: td.manifest.exclude_routes.clone().unwrap_or_default(),
                 },
@@ -963,6 +1028,7 @@ pub async fn get_active_theme_runtime(state: &AppState) -> ActiveThemeRuntime {
                 area.to_string(),
                 ThemeAreaRouteRule {
                     theme: DEFAULT_THEME_SHORT.to_string(),
+                    entry: "index.html".to_string(),
                     routes: Vec::new(),
                     exclude_routes: Vec::new(),
                 },
@@ -1001,14 +1067,15 @@ pub async fn get_active_theme_runtime(state: &AppState) -> ActiveThemeRuntime {
     }
 }
 
-pub fn resolve_theme_area_entry_path(disk: &InstalledThemeDisk, area: &str) -> PathBuf {
-    if let Some(rel) = disk.manifest.entries.as_ref().and_then(|e| e.get(area)) {
-        let cand = disk.dir.join(rel);
-        if cand.exists() {
-            return cand;
-        }
-    }
-    disk.dir.join("dist").join("index.html")
+pub async fn resolve_theme_area_entry_path(disk: &InstalledThemeDisk, area: &str) -> Option<PathBuf> {
+    let rel = disk.manifest.entries.as_ref().and_then(|e| e.get(area))
+        .map(String::as_str).unwrap_or("dist/index.html");
+    checked_file(&disk.dir, rel).await
+}
+
+// Keep raw/redirect JSON separate from managed values (including retired fields).
+fn custom_config_key(short: &str) -> String {
+    format!("{short}:custom")
 }
 
 pub async fn get_public_theme_info(
@@ -1021,8 +1088,9 @@ pub async fn get_public_theme_info(
     if let Some(sq) = short_q.filter(|s| !s.is_empty()) {
         if sq == DEFAULT_THEME_SHORT {
             target_disk = None;
-        } else if let Some(d) = rt.installed.get(sq) {
-            target_disk = Some(d.clone());
+        } else {
+            target_disk = Some(rt.installed.get(sq).cloned()
+                .ok_or_else(|| AppError::not_found(t("theme.notFound")))?);
         }
     } else if let Some(aq) = area_q.filter(|s| THEME_AREAS.contains(s)) {
         target_disk = rt
@@ -1035,7 +1103,11 @@ pub async fn get_public_theme_info(
     let mut settings_map = serde_json::Map::new();
     if let Some(ref td) = target_disk {
         if let Some(ref cfg) = td.manifest.configuration {
-            if cfg.r#type.as_deref().unwrap_or("managed") == "managed" {
+            if cfg.r#type.as_deref().unwrap_or("managed") != "managed" {
+                if let Some(saved) = rt.state.configs.get(&custom_config_key(&td.short)) {
+                    settings_map.extend(saved.clone());
+                }
+            } else {
                 let fields: Vec<ThemeManagedField> = cfg
                     .data
                     .as_ref()
@@ -1061,24 +1133,32 @@ pub async fn get_public_theme_info(
     } else {
         rt.short.clone()
     };
+    let assigned: Vec<_> = THEME_AREAS.iter().copied()
+        .filter(|area| rt.area_themes.get(*area) == Some(&resolved_short))
+        .collect();
     let settings_val = Value::Object(settings_map);
     Ok(json!({
         "theme": resolved_short,
-        "areas": rt.areas,
+        "areas": assigned,
         "areaThemes": rt.area_themes,
         "areaRules": rt.area_rules,
-        "routes": target_disk.as_ref().and_then(|d| d.manifest.routes.clone()).unwrap_or(rt.routes),
-        "excludeRoutes": target_disk.as_ref().and_then(|d| d.manifest.exclude_routes.clone()).unwrap_or(rt.exclude_routes),
+        "routes": target_disk.as_ref().and_then(|d| d.manifest.routes.clone()).unwrap_or_default(),
+        "excludeRoutes": target_disk.as_ref().and_then(|d| d.manifest.exclude_routes.clone()).unwrap_or_default(),
         "settings": settings_val,
         "theme_settings": settings_val,
+        "appearanceCss": rt.state.appearance.css(),
+        "template": {
+            "customHead": rt.state.custom_head, "customBody": rt.state.custom_body,
+            "customCss": rt.state.custom_css, "appearanceCss": rt.state.appearance.css(),
+        },
         "customTitle": rt.state.custom_title,
         "customDescription": rt.state.custom_description,
     }))
 }
 
 pub async fn get_admin_themes_overview(state: &AppState) -> Result<Value, AppError> {
-    let rt = get_active_theme_runtime(state).await;
-    let installed = get_installed_themes_map(state, true).await;
+    let rt = theme_runtime(state, true).await;
+    let installed = &rt.installed;
     let products: Vec<Value> = state
         .db
         .query_all(
@@ -1137,6 +1217,7 @@ pub async fn get_admin_themes_overview(state: &AppState) -> Result<Value, AppErr
         "areaThemes": rt.area_themes,
         "customTitle": rt.state.custom_title,
         "customDescription": rt.state.custom_description,
+        "appearance": rt.state.appearance,
         "customCss": rt.state.custom_css,
         "customHead": rt.state.custom_head,
         "customBody": rt.state.custom_body,
@@ -1168,7 +1249,7 @@ fn normalize_zip_entry_path(raw: &str) -> Result<Option<String>, AppError> {
         return Err(AppError::bad_request(t("theme.invalidZipPath")));
     }
     let segs: Vec<&str> = trimmed.split('/').collect();
-    if segs.iter().any(|&s| s.is_empty() || s == "." || s == "..") {
+    if segs.iter().any(|&s| s.is_empty() || s.ends_with(['.', ' ']) || s.contains(':') || s.chars().any(char::is_control)) {
         return Err(AppError::bad_request(t("theme.invalidZipPath")));
     }
     if segs[0] == "__MACOSX" || segs.last() == Some(&".DS_Store") {
@@ -1186,6 +1267,7 @@ fn parse_zip_bytes(buf: &[u8]) -> Result<Vec<(String, Vec<u8>)>, AppError> {
     }
     let mut entries = Vec::new();
     let mut total_bytes: usize = 0;
+    let mut paths = HashSet::new();
     for i in 0..archive.len() {
         let file = archive.by_index(i).map_err(|e| {
             let s = e.to_string().to_lowercase();
@@ -1210,6 +1292,9 @@ fn parse_zip_bytes(buf: &[u8]) -> Result<Vec<(String, Vec<u8>)>, AppError> {
         let Some(clean_path) = normalize_zip_entry_path(file.name())? else {
             continue;
         };
+        if !paths.insert(clean_path.to_lowercase()) {
+            return Err(AppError::bad_request(t("theme.invalidZipPath")));
+        }
         let remaining = THEME_MAX_UNCOMPRESSED_BYTES.saturating_sub(total_bytes);
         if file.size() as usize > remaining {
             return Err(AppError::bad_request(t("theme.zipTooLarge")));
@@ -1226,6 +1311,9 @@ fn parse_zip_bytes(buf: &[u8]) -> Result<Vec<(String, Vec<u8>)>, AppError> {
         entries.push((clean_path, data));
     }
 
+    if paths.iter().any(|p| p.match_indices('/').any(|(i, _)| paths.contains(&p[..i]))) {
+        return Err(AppError::bad_request(t("theme.invalidZipPath")));
+    }
     // unwrap single root folder if manifest is inside it
     let has_root_manifest = entries
         .iter()
@@ -1237,15 +1325,9 @@ fn parse_zip_bytes(buf: &[u8]) -> Result<Vec<(String, Vec<u8>)>, AppError> {
                 .iter()
                 .all(|(p, _)| p.starts_with(prefix) && p.len() > prefix.len())
             {
-                let stripped: Vec<(String, Vec<u8>)> = entries
-                    .iter()
-                    .map(|(p, d)| (p[prefix.len()..].to_string(), d.clone()))
-                    .collect();
-                if stripped
-                    .iter()
-                    .any(|(p, _)| !p.contains('/') && THEME_MANIFEST_FILES.contains(&p.as_str()))
-                {
-                    return Ok(stripped);
+                let len = prefix.len();
+                for (path, _) in &mut entries {
+                    path.drain(..len);
                 }
             }
         }
@@ -1253,15 +1335,25 @@ fn parse_zip_bytes(buf: &[u8]) -> Result<Vec<(String, Vec<u8>)>, AppError> {
     Ok(entries)
 }
 
-pub async fn install_theme_zip(state: &AppState, zip_bytes: &[u8]) -> Result<Value, AppError> {
+struct ThemePackage {
+    manifest: ThemeManifest,
+    entries: Vec<(String, Vec<u8>)>,
+}
+
+fn package_error(field: &str) -> AppError {
+    AppError::bad_request(crate::i18n::t_vars("theme.manifestInvalidField", &[("field", field)]))
+}
+
+fn parse_theme_package(zip_bytes: &[u8]) -> Result<ThemePackage, AppError> {
     if zip_bytes.len() > THEME_MAX_ZIP_BYTES {
         return Err(AppError::bad_request(t("theme.zipTooLarge")));
     }
     let entries = parse_zip_bytes(zip_bytes)?;
-    let manifest_entry = THEME_MANIFEST_FILES
-        .iter()
-        .find_map(|name| entries.iter().find(|(p, _)| p == name))
-        .ok_or_else(|| AppError::bad_request(t("theme.manifestMissing")))?;
+    let mut manifests = entries.iter().filter(|(path, _)| THEME_MANIFEST_FILES.contains(&path.as_str()));
+    let manifest_entry = manifests.next().ok_or_else(|| AppError::bad_request(t("theme.manifestMissing")))?;
+    if manifests.next().is_some() {
+        return Err(package_error("manifest"));
+    }
     let raw_json: Value = serde_json::from_slice(&manifest_entry.1)
         .map_err(|_| AppError::bad_request(t("theme.manifestInvalidJson")))?;
     let manifest = validate_manifest_raw(&raw_json).map_err(|field| {
@@ -1270,9 +1362,10 @@ pub async fn install_theme_zip(state: &AppState, zip_bytes: &[u8]) -> Result<Val
             &[("field", &field)],
         ))
     })?;
-    let has_index = entries
-        .iter()
-        .any(|(p, d)| p == "dist/index.html" && !d.is_empty());
+    let is_html = |path: &str| entries.iter().any(|(p, d)| {
+        p == path && std::str::from_utf8(d).is_ok_and(|s| !s.trim().is_empty())
+    });
+    let has_index = is_html("dist/index.html");
     if !has_index {
         return Err(AppError::bad_request(t("theme.indexMissing")));
     }
@@ -1282,7 +1375,7 @@ pub async fn install_theme_zip(state: &AppState, zip_bytes: &[u8]) -> Result<Val
                 let rel = normalize_relative_asset_path(raw_e);
                 let ok = rel
                     .as_deref()
-                    .is_some_and(|r| entries.iter().any(|(p, d)| p == r && !d.is_empty()));
+                    .is_some_and(|r| is_html(r));
                 if !ok {
                     return Err(AppError::bad_request(crate::i18n::t_vars(
                         "theme.manifestInvalidField",
@@ -1294,10 +1387,9 @@ pub async fn install_theme_zip(state: &AppState, zip_bytes: &[u8]) -> Result<Val
     }
     if let Some(ref preview) = manifest.preview {
         let lower = preview.to_ascii_lowercase();
-        if !lower.starts_with("http://")
-            && !lower.starts_with("https://")
-            && !preview.starts_with("/themes/")
-            && normalize_relative_asset_path(preview).is_none()
+        let local = preview.strip_prefix(&format!("/themes/{}/", manifest.short)).unwrap_or(preview);
+        if !lower.starts_with("http://") && !lower.starts_with("https://")
+            && !normalize_relative_asset_path(local).is_some_and(|rel| entries.iter().any(|(p, _)| p == &rel))
         {
             return Err(AppError::bad_request(crate::i18n::t_vars(
                 "theme.manifestInvalidField",
@@ -1306,6 +1398,46 @@ pub async fn install_theme_zip(state: &AppState, zip_bytes: &[u8]) -> Result<Val
         }
     }
     if let Some(ref cfg) = manifest.configuration {
+        let ty = cfg.r#type.as_deref().unwrap_or("managed");
+        if !THEME_CONFIG_TYPES.contains(&ty) {
+            return Err(package_error("configuration.type"));
+        }
+        if ty == "managed" {
+            let fields = cfg.data.as_ref().and_then(Value::as_array)
+                .ok_or_else(|| package_error("configuration.data"))?;
+            let mut keys = HashSet::new();
+            for (index, raw) in fields.iter().enumerate() {
+                let invalid = || package_error(&format!("configuration.data[{index}]"));
+                let field: ThemeManagedField = serde_json::from_value(raw.clone()).map_err(|_| invalid())?;
+                if !THEME_MANAGED_FIELD_TYPES.contains(&field.r#type.as_str()) || !valid_i18n_required(&field.name) {
+                    return Err(invalid());
+                }
+                if matches!(field.r#type.as_str(), "title" | "textbox") {
+                    continue;
+                }
+                let key = field.key.as_deref().unwrap_or("");
+                if key.trim().is_empty() || !keys.insert(key.to_string()) || matches!(key, "__proto__" | "constructor" | "prototype") {
+                    return Err(invalid());
+                }
+                if let Some(v) = &field.default {
+                    let valid = match field.r#type.as_str() {
+                        "switch" => v.is_boolean(),
+                        "number" => v.as_f64().or_else(|| v.as_str()?.trim().parse().ok()).is_some_and(f64::is_finite),
+                        "color" => v.as_str().is_some_and(valid_color),
+                        _ => true,
+                    };
+                    if !valid {
+                        return Err(invalid());
+                    }
+                }
+                if field.r#type == "select" {
+                    let options = parse_theme_select_options(field.options.as_deref());
+                    if options.is_empty() || field.default.as_ref().is_some_and(|v| !options.iter().any(|o| v == o)) {
+                        return Err(invalid());
+                    }
+                }
+            }
+        }
         if cfg.r#type.as_deref() == Some("redirect")
             && normalize_theme_redirect_path(cfg.data.as_ref(), "/").is_none()
         {
@@ -1328,11 +1460,53 @@ pub async fn install_theme_zip(state: &AppState, zip_bytes: &[u8]) -> Result<Val
         }
     }
 
+    Ok(ThemePackage { manifest, entries })
+}
+
+async fn read_package(bytes: Vec<u8>) -> Result<ThemePackage, AppError> {
+    let locale = crate::i18n::current_locale_state();
+    tokio::task::spawn_blocking(move || match locale {
+        Some(ctx) => crate::i18n::with_locale_sync(ctx, || parse_theme_package(&bytes)),
+        None => parse_theme_package(&bytes),
+    })
+        .await.map_err(AppError::internal)?
+}
+
+fn installed_revision(disk: Option<&InstalledThemeDisk>) -> String {
+    disk.map(|d| format!("{}:{}", d.short, d.updated_at)).unwrap_or_else(|| "new".into())
+}
+
+pub async fn inspect_theme_zip(state: &AppState, bytes: Vec<u8>) -> Result<Value, AppError> {
+    let ThemePackage { manifest, entries } = read_package(bytes).await?;
+    let rt = theme_runtime(state, true).await;
+    let old = rt.installed.values().find(|t| t.short.eq_ignore_ascii_case(&manifest.short));
+    let assigned: Vec<_> = THEME_AREAS.iter().copied().filter(|a| {
+        rt.area_themes.get(*a).is_some_and(|s| s.eq_ignore_ascii_case(&manifest.short))
+    }).collect();
+    Ok(json!({
+        "short": manifest.short, "name": manifest.name, "version": manifest.version,
+        "areas": manifest.areas.unwrap_or_else(|| DEFAULT_THEME_AREAS.iter().map(|s| s.to_string()).collect()),
+        "files": entries.len(), "bytes": entries.iter().map(|(_, d)| d.len()).sum::<usize>(),
+        "revision": installed_revision(old),
+        "replaces": old.map(|d| d.manifest.version.as_deref().unwrap_or("")),
+        "assignedAreas": assigned,
+    }))
+}
+
+pub async fn install_theme_zip(state: &AppState, bytes: Vec<u8>, expected: Option<&str>) -> Result<Value, AppError> {
+    let package = read_package(bytes).await?;
+    state.kv.with_app_lock("themes", 30_000, || install_package(state, package, expected)).await
+}
+
+async fn install_package(state: &AppState, package: ThemePackage, expected: Option<&str>) -> Result<Value, AppError> {
+    let ThemePackage { manifest, entries } = package;
     let root = &state.config.theme_directory;
     fs::create_dir_all(root).await.map_err(AppError::internal)?;
     let tok = random_token(8);
     let staging = root.join(format!(".staging-{tok}"));
-    let mut backup: Option<PathBuf> = None;
+    let mut backup: Option<(PathBuf, PathBuf)> = None;
+    let target_dir = root.join(&manifest.short);
+    let mut swapped = false;
 
     let res: Result<Value, AppError> = async {
         fs::create_dir_all(&staging)
@@ -1351,6 +1525,9 @@ pub async fn install_theme_zip(state: &AppState, zip_bytes: &[u8]) -> Result<Val
             fs::write(&dest, data).await.map_err(AppError::internal)?;
         }
 
+        let mut loaded = read_theme_directory(&staging, &manifest.short).await
+            .ok_or_else(|| AppError::bad_request(t("theme.installFailed")))?;
+        loaded.dir = target_dir.clone();
         let mut existing_name: Option<String> = None;
         if let Ok(mut rd) = fs::read_dir(root).await {
             while let Ok(Some(ent)) = rd.next_entry().await {
@@ -1359,30 +1536,34 @@ pub async fn install_theme_zip(state: &AppState, zip_bytes: &[u8]) -> Result<Val
                     && ent.file_type().await.is_ok_and(|ft| ft.is_dir())
                     && name.eq_ignore_ascii_case(&manifest.short)
                 {
-                    existing_name = Some(name);
-                    break;
+                    if existing_name.replace(name).is_some() {
+                        return Err(AppError::conflict(t("theme.changed")));
+                    }
                 }
             }
         }
-        let target_dir = root.join(&manifest.short);
+        let previous = match existing_name.as_deref() {
+            Some(name) => Some(read_theme_directory(&root.join(name), name).await
+                .ok_or_else(|| AppError::conflict(t("theme.changed")))?),
+            None => None,
+        };
+        if expected.is_some_and(|rev| rev != installed_revision(previous.as_ref())) {
+            return Err(AppError::conflict(t("theme.changed")));
+        }
         if let Some(ref ex) = existing_name {
             let b = root.join(format!(".backup-{tok}"));
             fs::rename(root.join(ex), &b)
                 .await
                 .map_err(AppError::internal)?;
-            backup = Some(b);
+            backup = Some((b, root.join(ex)));
         }
         fs::rename(&staging, &target_dir)
             .await
             .map_err(AppError::internal)?;
-        if let Some(ref b) = backup {
-            let _ = fs::remove_dir_all(b).await;
-            backup = None;
-        }
-        invalidate_theme_disk_cache().await;
-
+        swapped = true;
         let cur = load_theme_state(state, true).await;
-        if let Some(ref ex) = existing_name {
+        if let Some(previous) = previous {
+            let ex = &previous.short;
             let mut configs = cur.configs.clone();
             let mut next_areas = cur.area_themes.clone();
             let mut area_changed = false;
@@ -1395,13 +1576,12 @@ pub async fn install_theme_zip(state: &AppState, zip_bytes: &[u8]) -> Result<Val
                 }
             }
             let active_hit = cur.active.eq_ignore_ascii_case(&manifest.short);
-            if active_hit || area_changed {
-                if ex != &manifest.short
-                    && configs.contains_key(ex)
-                    && !configs.contains_key(&manifest.short)
+            if area_changed || ex != &manifest.short {
+                for (old, new) in [(ex.clone(), manifest.short.clone()),
+                    (custom_config_key(ex), custom_config_key(&manifest.short))]
                 {
-                    if let Some(old_cfg) = configs.remove(ex) {
-                        configs.insert(manifest.short.clone(), old_cfg);
+                    if let Some(value) = configs.remove(&old) {
+                        configs.insert(new, value);
                     }
                 }
                 let mut patch = serde_json::Map::new();
@@ -1420,27 +1600,28 @@ pub async fn install_theme_zip(state: &AppState, zip_bytes: &[u8]) -> Result<Val
             }
         }
 
-        let installed = get_installed_themes_map(state, true).await;
-        let loaded = installed
-            .get(&manifest.short)
-            .ok_or_else(|| AppError::bad_request(t("theme.installFailed")))?;
+        invalidate_theme_disk_cache().await;
         let rt = get_active_theme_runtime(state).await;
         let assigned: Vec<String> = THEME_AREAS
             .iter()
             .filter(|&&a| rt.area_themes.get(a).map(|s| s.as_str()) == Some(loaded.short.as_str()))
             .map(|&a| a.to_string())
             .collect();
-        Ok(to_theme_item_dto(loaded, &rt.short, assigned))
+        Ok(to_theme_item_dto(&loaded, &rt.short, assigned))
     }
     .await;
 
     if res.is_err() {
-        let _ = fs::remove_dir_all(&staging).await;
-        if let Some(ref b) = backup {
-            if b.exists() {
-                let _ = fs::rename(b, root.join(&manifest.short)).await;
-            }
+        if swapped {
+            fs::rename(&target_dir, &staging).await.map_err(AppError::internal)?;
         }
+        if let Some((saved, original)) = backup {
+            fs::rename(saved, original).await.map_err(AppError::internal)?;
+        }
+        let _ = fs::remove_dir_all(&staging).await;
+        invalidate_theme_disk_cache().await;
+    } else if let Some((saved, _)) = backup {
+        let _ = fs::remove_dir_all(saved).await;
     }
     res
 }
@@ -1523,8 +1704,8 @@ pub async fn save_area_themes(
     state
         .kv
         .with_app_lock("themes", 30_000, || async {
-            let rt = get_active_theme_runtime(state).await;
-            let installed = get_installed_themes_map(state, true).await;
+            let rt = theme_runtime(state, true).await;
+            let installed = &rt.installed;
             let mut next = rt.area_themes.clone();
             for &area in THEME_AREAS {
                 let Some(raw) = input.get(area) else { continue };
@@ -1586,8 +1767,8 @@ pub async fn delete_installed_theme(state: &AppState, short: &str) -> Result<(),
         .kv
         .with_app_lock("themes", 30_000, || async {
             let ts = load_theme_state(state, true).await;
-            let rt = get_active_theme_runtime(state).await;
-            let installed = get_installed_themes_map(state, true).await;
+            let rt = theme_runtime(state, true).await;
+            let installed = &rt.installed;
             let disk = installed
                 .get(short)
                 .ok_or_else(|| AppError::not_found(t("theme.notFound")))?;
@@ -1598,9 +1779,10 @@ pub async fn delete_installed_theme(state: &AppState, short: &str) -> Result<(),
                 .await
                 .map_err(AppError::internal)?;
             invalidate_theme_disk_cache().await;
-            if ts.configs.contains_key(&disk.short) {
-                let mut next_configs = ts.configs.clone();
-                next_configs.remove(&disk.short);
+            let mut next_configs = ts.configs;
+            let managed = next_configs.remove(&disk.short);
+            let custom = next_configs.remove(&custom_config_key(&disk.short));
+            if managed.is_some() || custom.is_some() {
                 state
                     .settings
                     .set_setting("themes", json!({ "configs": next_configs }))
@@ -1623,8 +1805,13 @@ pub async fn get_admin_theme_settings(state: &AppState, short: &str) -> Result<V
         .get(short)
         .ok_or_else(|| AppError::not_found(t("theme.notFound")))?;
     let cfg = disk.manifest.configuration.as_ref();
+    let key = if cfg.is_some_and(|c| c.r#type.as_deref().unwrap_or("managed") != "managed") {
+        custom_config_key(&disk.short)
+    } else {
+        disk.short.clone()
+    };
     let (values, public_values) =
-        merge_theme_managed_values(cfg, ts.configs.get(&disk.short), Some(&valid));
+        merge_theme_managed_values(cfg, ts.configs.get(&key), Some(&valid));
     Ok(json!({
         "short": disk.short,
         "name": disk.manifest.name,
@@ -1635,6 +1822,14 @@ pub async fn get_admin_theme_settings(state: &AppState, short: &str) -> Result<V
 }
 
 pub async fn save_admin_theme_settings(
+    state: &AppState,
+    short: &str,
+    input: HashMap<String, Value>,
+) -> Result<Value, AppError> {
+    state.kv.with_app_lock("themes", 30_000, || save_settings_locked(state, short, input)).await
+}
+
+async fn save_settings_locked(
     state: &AppState,
     short: &str,
     input: HashMap<String, Value>,
@@ -1652,8 +1847,21 @@ pub async fn save_admin_theme_settings(
         .manifest
         .configuration
         .as_ref()
-        .filter(|c| c.r#type.as_deref().unwrap_or("managed") == "managed")
         .ok_or_else(|| AppError::bad_request(t("theme.noConfiguration")))?;
+    if cfg.r#type.as_deref().unwrap_or("managed") != "managed" {
+        if serde_json::to_vec(&input).map_err(AppError::internal)?.len() > THEME_CUSTOM_HTML_LIMIT
+            || input.keys().any(|k| k.trim().is_empty() || matches!(k.as_str(), "__proto__" | "prototype" | "constructor"))
+        {
+            return Err(AppError::bad_request(t("err.badRequest")));
+        }
+        let mut configs = ts.configs;
+        configs.insert(custom_config_key(short), input.clone());
+        state.settings.set_setting("themes", json!({ "configs": configs })).await.map_err(AppError::internal)?;
+        return Ok(json!({
+            "short": short, "name": disk.manifest.name, "configuration": cfg,
+            "values": input, "publicValues": input,
+        }));
+    }
     let fields: Vec<ThemeManagedField> = cfg
         .data
         .as_ref()
@@ -1668,6 +1876,18 @@ pub async fn save_admin_theme_settings(
             continue;
         }
         let raw_val = input.get(key);
+        if let Some(v) = raw_val {
+            let ok = match field.r#type.as_str() {
+                "switch" => v.is_boolean(),
+                "number" => v.is_number() || v.is_string(),
+                "products" | "plans" | "nodes" => v.is_array() || v.as_str().is_some_and(|s| serde_json::from_str::<Vec<Value>>(s).is_ok()),
+                "color" => v.as_str().is_some_and(valid_color),
+                _ => v.is_string(),
+            };
+            if !ok {
+                return Err(AppError::bad_request(crate::i18n::t_vars("err.invalidField", &[("field", key)])));
+            }
+        }
         if is_theme_resource_field(&field.r#type) {
             let set = match field.r#type.as_str() {
                 "products" => &valid.products,
@@ -1702,28 +1922,9 @@ pub async fn save_admin_theme_settings(
                 next_stored.insert(key.clone(), Value::Bool(b));
             }
             "number" => {
-                let cand = if let Some(rv) = raw_val {
-                    if rv.is_null() {
-                        prev.and_then(|m| m.get(key))
-                            .or(field.default.as_ref())
-                            .and_then(|v| v.as_f64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok())))
-                            .unwrap_or(0.0)
-                    } else {
-                        rv.as_f64()
-                            .or_else(|| rv.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
-                            .ok_or_else(|| {
-                                AppError::bad_request(crate::i18n::t_vars(
-                                    "err.invalidField",
-                                    &[("field", key)],
-                                ))
-                            })?
-                    }
-                } else {
-                    prev.and_then(|m| m.get(key))
-                        .or(field.default.as_ref())
-                        .and_then(|v| v.as_f64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok())))
-                        .unwrap_or(0.0)
-                };
+                let cand = raw_val.or_else(|| prev.and_then(|m| m.get(key))).or(field.default.as_ref())
+                    .map(|v| v.as_f64().or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok())).unwrap_or(f64::NAN))
+                    .unwrap_or(0.0);
                 if !cand.is_finite() {
                     return Err(AppError::bad_request(crate::i18n::t_vars(
                         "err.invalidField",
@@ -1818,11 +2019,9 @@ pub async fn save_theme_custom_html(
         "customHead": custom_head,
         "customBody": custom_body,
     });
-    state
-        .settings
-        .set_setting("themes", patch.clone())
-        .await
-        .map_err(AppError::internal)?;
+    state.kv.with_app_lock("themes", 30_000, || async {
+        state.settings.set_setting("themes", patch.clone()).await.map_err(AppError::internal)
+    }).await?;
     Ok(patch)
 }
 
@@ -1856,11 +2055,21 @@ pub async fn render_entry_html(
     area: Option<&str>,
     theme_short: Option<&str>,
 ) -> Result<String, AppError> {
+    let ts = load_theme_state(state, false).await;
+    render_with_settings(state, file_path, area, theme_short, &ts).await
+}
+
+pub async fn render_with_settings(
+    state: &AppState,
+    file_path: &Path,
+    area: Option<&str>,
+    theme_short: Option<&str>,
+    ts: &ThemeStateSettings,
+) -> Result<String, AppError> {
     let mut html = fs::read_to_string(file_path)
         .await
         .map_err(AppError::internal)?;
     let site = state.settings.site().await;
-    let ts = load_theme_state(state, false).await;
 
     if area.is_some() || theme_short.is_some() {
         let mut attrs = Vec::new();
@@ -1876,9 +2085,9 @@ pub async fn render_entry_html(
         static STRIP_THEME_RE: OnceLock<Regex> = OnceLock::new();
         let html_re = HTML_TAG_RE.get_or_init(|| Regex::new(r"(?i)<html(\b[^>]*)>").unwrap());
         let strip_a = STRIP_AREA_RE
-            .get_or_init(|| Regex::new(r#"(?i)\s+data-pd-area="[^"]*""#).unwrap());
+            .get_or_init(|| Regex::new(r#"(?i)\s+data-pd-area\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)"#).unwrap());
         let strip_t = STRIP_THEME_RE
-            .get_or_init(|| Regex::new(r#"(?i)\s+data-pd-theme="[^"]*""#).unwrap());
+            .get_or_init(|| Regex::new(r#"(?i)\s+data-pd-theme\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)"#).unwrap());
         html = html_re
             .replace(&html, |caps: &regex::Captures| {
                 let existing = &caps[1];
@@ -1908,7 +2117,7 @@ pub async fn render_entry_html(
         static DESC_RE: OnceLock<Regex> = OnceLock::new();
         static HEAD_CLOSE_RE: OnceLock<Regex> = OnceLock::new();
         let desc_re = DESC_RE.get_or_init(|| {
-            Regex::new(r#"(?i)<meta\s+name=["']description["']\s+content=["'][^"']*["']\s*/?>"#)
+            Regex::new(r#"(?i)<meta\b[^>]*\sname\s*=\s*["']description["'][^>]*>"#)
                 .unwrap()
         });
         let head_re = HEAD_CLOSE_RE.get_or_init(|| Regex::new(r"(?i)</head>").unwrap());
@@ -1928,6 +2137,14 @@ pub async fn render_entry_html(
         }
     }
 
+    if theme_short == Some(DEFAULT_THEME_SHORT) {
+        let appearance = ts.appearance.css();
+        if !appearance.is_empty() {
+            if let Some(pos) = html.to_ascii_lowercase().find("</head>") {
+                html.insert_str(pos, &format!("<style id=\"pd-appearance\">{appearance}</style>\n"));
+            }
+        }
+    }
     let css = ts.custom_css.trim();
     if !css.is_empty() {
         static STYLE_CLOSE_RE: OnceLock<Regex> = OnceLock::new();
@@ -1972,6 +2189,22 @@ pub struct ResolvedStaticAsset {
     pub immutable: bool,
 }
 
+async fn checked_file(root: &Path, rel: &str) -> Option<PathBuf> {
+    let mut full = root.to_path_buf();
+    if !fs::symlink_metadata(root).await.ok()?.is_dir() {
+        return None;
+    }
+    let mut parts = rel.split('/').peekable();
+    while let Some(part) = parts.next() {
+        full.push(part);
+        let meta = fs::symlink_metadata(&full).await.ok()?;
+        if if parts.peek().is_some() { !meta.is_dir() } else { !meta.is_file() } {
+            return None;
+        }
+    }
+    Some(full)
+}
+
 pub async fn resolve_safe_static_file(
     root_dir: &Path,
     url_sub_path: &str,
@@ -1981,14 +2214,7 @@ pub async fn resolve_safe_static_file(
     if rel.split('/').any(|s| s.starts_with('.')) {
         return None;
     }
-    let full = root_dir.join(&rel);
-    if !full.starts_with(root_dir) {
-        return None;
-    }
-    let meta = fs::symlink_metadata(&full).await.ok()?;
-    if !meta.is_file() || meta.file_type().is_symlink() {
-        return None;
-    }
+    let full = checked_file(root_dir, &rel).await?;
     let ext = full
         .extension()
         .and_then(|e| e.to_str())

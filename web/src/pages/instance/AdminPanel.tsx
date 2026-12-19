@@ -1,4 +1,4 @@
-import { useMutation } from '@tanstack/react-query';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { ArrowRightLeft, Ban, CircleCheck, RefreshCw, RotateCcw, Send, Trash2, UserRoundCog, Zap } from 'lucide-react';
 import { useState, type ReactNode } from 'react';
 import { Link, useNavigate } from 'react-router';
@@ -23,6 +23,51 @@ import { cn } from '@/lib/cn';
 import { LimitFields, limitForm, limitPayload } from '@/components/resource-limits';
 
 type Action = 'unsuspend' | 'reset_traffic' | 'retry_create' | 'apply_limits' | 'sync';
+
+function GuestKsm({ id }: { id: number }) {
+  const { t } = useI18n();
+  const qc = useQueryClient();
+  const path = `/admin/instances/${id}/ksm`;
+  const queryKey = ['instance-ksm', id];
+  const current = useQuery({
+    queryKey,
+    queryFn: () => api.get<{ allow: boolean }>(path),
+    retry: false,
+  });
+  const change = useMutation({
+    mutationFn: (allow: boolean) => api.put<{ allow: boolean }>(path, { allow }),
+    onSuccess: (data) => {
+      qc.setQueryData(queryKey, data);
+      toast.success(t('common.saved'), t('ksm.guestHint'));
+    },
+    onError: (e) => toast.error(errorText(e)),
+  });
+
+  return (
+    <Card className="flex flex-wrap items-center gap-3 p-4">
+      <div className="min-w-0 flex-1 basis-64">
+        <h3 className="text-sm font-medium text-fg">{t('ksm.guest')}</h3>
+        <p className="mt-1 text-xs leading-relaxed text-fg-3">{t('ksm.guestHint')}</p>
+        {current.error && <p className="mt-1 break-words text-xs text-danger-text">{errorText(current.error)}</p>}
+      </div>
+      {current.data ? (
+        <Select
+          aria-label={t('ksm.guest')}
+          className="w-44"
+          value={current.data.allow ? 'allow' : 'deny'}
+          disabled={change.isPending || current.isFetching || !!current.error}
+          onChange={(v) => change.mutate(v === 'allow')}
+          options={[{ value: 'allow', label: t('ksm.allow') }, { value: 'deny', label: t('ksm.deny') }]}
+        />
+      ) : null}
+      {(!current.data || current.error) && (
+        <Button size="sm" variant="ghost" loading={current.isFetching} onClick={() => void current.refetch()}>
+          {t('common.refresh')}
+        </Button>
+      )}
+    </Card>
+  );
+}
 
 function toForm(inst: AdminInstanceDTO) {
   return {
@@ -276,6 +321,8 @@ export default function AdminPanel({ inst }: { inst: AdminInstanceDTO }) {
         />
       </Card>
 
+      {isVmType(inst.type) && movable && <GuestKsm key={inst.id} id={inst.id} />}
+
       {/* 规格与计费：三行，每行最多 6 个字段 */}
       <Card className="overflow-hidden">
         <div className="flex flex-wrap items-baseline gap-x-3 gap-y-0.5 border-b border-line px-4 py-3">
@@ -312,9 +359,9 @@ export default function AdminPanel({ inst }: { inst: AdminInstanceDTO }) {
             <Input value={form.remark} onChange={set('remark')} maxLength={500} />
           </FormField>
         </div>
-        {/* 性能限制：CPU 配额与优先级、进程数、磁盘 I/O */}
-        <div className={cn('grid grid-cols-2 gap-x-3 gap-y-3 border-t border-line px-4 py-4 sm:grid-cols-4', isVmType(inst.type) ? 'xl:grid-cols-4' : 'xl:grid-cols-5')}>
-          <LimitFields active={inst.protectionState} value={form.limits} onChange={(limits) => setForm({ ...form, limits })} type={inst.type} hints={false} />
+        {/* 性能限制：CPU 配额与优先级、KVM 磁盘 I/O */}
+        <div className={cn('grid grid-cols-2 gap-x-3 gap-y-3 border-t border-line px-4 py-4 sm:grid-cols-4', isVmType(inst.type) ? 'xl:grid-cols-4' : 'xl:grid-cols-2')}>
+          <LimitFields cores={form.cpu} active={inst.protectionState} value={form.limits} onChange={(limits) => setForm({ ...form, limits })} type={inst.type} hints={false} />
         </div>
         <div className="flex items-center justify-end gap-2 border-t border-line bg-surface-2/50 px-4 py-2.5">
           {dirty && (

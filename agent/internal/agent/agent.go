@@ -1,5 +1,5 @@
 // Package agent 是宿主机 Agent 的主循环：定时向面板上报宿主机状态（心跳），并按回复驱动各功能模块——
-// 虚拟机 CPU 限制（vmlimits）、自动升级（upgrade）、节点测试与上架拨测（nodetest）、实例资源上报（instances）、智能分流（egress）、NAT 端口映射（portmap）。
+// 自动升级（upgrade）、节点测试与上架拨测（nodetest）、实例资源上报（instances）、智能分流（egress）、NAT 端口映射（portmap）。
 // 模块只执行签名有效的回复（签名配置下）。
 package agent
 
@@ -27,15 +27,12 @@ import (
 	"github.com/paledove/agent/internal/pve"
 	"github.com/paledove/agent/internal/traffic"
 	"github.com/paledove/agent/internal/upgrade"
-	"github.com/paledove/agent/internal/vmlimits"
 )
 
 const (
 	defaultInterval = 10 * time.Second
 	minInterval     = 5 * time.Second
 	maxInterval     = 5 * time.Minute
-	// 虚拟机 CPU 限制每 30 秒同步一次
-	vmLimitsEvery = 30 * time.Second
 )
 
 // Report 为上报给面板的宿主机状态（字段与面板 /api/agent/nodes/report 的校验一致）
@@ -88,7 +85,6 @@ type Agent struct {
 	panel      *panel.Client
 	cpu        *hostinfo.CPUSampler
 	pve        *pve.Client
-	vm         *vmlimits.Limiter
 	upgrader   *upgrade.Upgrader
 	ping       *nodetest.Pinger
 	listing    *nodetest.ListingRunner
@@ -108,7 +104,6 @@ func New(cfg config.Config) *Agent {
 		panel:      client,
 		cpu:        hostinfo.NewCPUSampler(),
 		pve:        pveClient,
-		vm:         vmlimits.New(pveClient),
 		upgrader:   upgrade.New(cfg.PanelURL, client.HTTP()),
 		ping:       nodetest.New(),
 		listing:    nodetest.NewListingRunner(),
@@ -218,18 +213,11 @@ func (a *Agent) report(ctx context.Context) (time.Duration, error) {
 	return time.Duration(r.Interval) * time.Second, nil
 }
 
-// Run 常驻运行：先同步虚拟机限制（启动时立即执行一次，之后每 30 秒），再上报；按面板回复调整上报间隔
+// Run 定时上报宿主机状态，按面板回复调整上报间隔。
 func (a *Agent) Run(ctx context.Context) {
 	interval := defaultInterval
-	lastVM := time.Time{}
 	failures := 0
 	for {
-		if time.Since(lastVM) >= vmLimitsEvery {
-			lastVM = time.Now()
-			if err := a.vm.Sync(ctx, a.panel); err != nil {
-				logx.Once("vm:"+err.Error(), "同步虚拟机 CPU 限制失败：%v", err)
-			}
-		}
 		next, err := a.report(ctx)
 		if err != nil {
 			failures++

@@ -314,6 +314,9 @@ async function apiGet(path) {
 }
 
 async function apiMutate(method, path, body) {
+  if (document.documentElement.dataset.pdPreview) {
+    throw new Error(state.locale === 'en' ? 'Preview is read-only' : '预览模式下不能修改数据');
+  }
   const res = await fetch(`/api${path}`, {
     method,
     credentials: 'same-origin',
@@ -338,18 +341,38 @@ const apiPost = (path, body) => apiMutate('POST', path, body);
 function classifyArea(pathname) {
   if (pathname === '/admin' || pathname.startsWith('/admin/')) return 'admin';
   if (['/login', '/register', '/forgot-password', '/reset-password', '/verify-email'].includes(pathname)) return 'auth';
-  if (pathname === '/console' || pathname.startsWith('/console/')) return 'console';
+  const legacy = ['/dashboard', '/instances', '/vpc', '/billing', '/invoices', '/invite', '/account',
+    '/terminal', '/docs/api', '/transfer', '/activity', '/notifications', '/tickets'];
+  if (pathname === '/console' || pathname.startsWith('/console/')
+    || legacy.some((p) => pathname === p || pathname.startsWith(p + '/'))) return 'console';
   return 'public';
 }
 
-/** 跨区域跳转时，若目标区域绑定的是内置主题或其他主题，执行浏览器整页跳转 */
+function routeMatches(path, pattern) {
+  const rule = pattern.trim();
+  if (rule === '/') return path === '/';
+  const base = rule.endsWith('/*') ? rule.slice(0, -2) : rule.replace(/\/+$/, '');
+  return path === base || path.startsWith(base + '/');
+}
+
+function canNavigateInPlace(path) {
+  if (/^\/(?:api|themes|__builtin)(?:\/|$)/.test(path)) return false;
+  const area = classifyArea(path);
+  const rules = state.config?.areaRules;
+  const rule = rules?.[area];
+  const assigned = rule?.theme || state.config?.areaThemes?.[area];
+  if (assigned && assigned !== THEME_SHORT) return false;
+  if (rule?.excludeRoutes?.some((r) => routeMatches(path, r))) return false;
+  if (rule?.routes?.length && !rule.routes.some((r) => routeMatches(path, r))) return false;
+  const current = rules?.[document.documentElement.dataset.pdArea];
+  return (current?.entry || 'dist/index.html') === (rule?.entry || 'dist/index.html');
+}
+
 function navigateTo(path) {
   const url = new URL(path, window.location.origin);
-  const targetArea = classifyArea(url.pathname);
-  const areaThemes = state.config?.areaThemes || {};
-  const assigned = areaThemes[targetArea];
-  if (assigned && assigned !== THEME_SHORT) {
-    window.location.assign(path);
+  if (url.origin !== window.location.origin || !/^https?:$/.test(url.protocol)) return;
+  if (!canNavigateInPlace(url.pathname)) {
+    window.location.assign(url.href);
     return;
   }
   state.authError = '';
@@ -444,6 +467,7 @@ async function loadDocsList() {
 async function onRouteEnter() {
   const pathname = window.location.pathname;
   const area = classifyArea(pathname);
+  document.documentElement.dataset.pdArea = area;
 
   if (pathname === '/verify-email') {
     await triggerTokenEmailVerify();
@@ -1467,6 +1491,11 @@ async function bootstrap() {
   state.plans = Array.isArray(planRes) ? planRes : [];
   state.images = Array.isArray(imgRes) ? imgRes : [];
   state.me = meRes?.user ?? null;
+  if (document.documentElement.dataset.pdPreview) {
+    const area = classifyArea(window.location.pathname);
+    if (area === 'auth') state.me = null;
+    if (area === 'console' && state.me) state.me = { ...state.me, role: 'USER' };
+  }
   await onRouteEnter();
 }
 

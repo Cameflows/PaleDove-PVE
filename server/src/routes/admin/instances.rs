@@ -27,7 +27,7 @@ use crate::services::models::{
 };
 use crate::services::operations::{refresh_power_status, sync_instance_hostname};
 use crate::services::serializers::to_task;
-use crate::services::spec::assert_disk_limits;
+use crate::services::spec::{assert_disk_limits, parse_cpu_settings};
 use crate::services::tasks::{enqueue_task, EnqueueOptions};
 use crate::shared::{
     money_str, validate_hostname, validate_instance_password, validate_ssh_keys, BILLING_CYCLES,
@@ -205,9 +205,13 @@ async fn create_instance(
         .unwrap_or_default();
     validate_ssh_keys(&ssh_keys)?;
 
-    let cpu = obj.get("cpu").and_then(|v| v.as_i64()).unwrap_or(1).clamp(1, 256) as i32;
-    let cpu_allowance = obj.get("cpuAllowance").and_then(|v| v.as_i64()).map(|n| n as i32);
-    let cpu_priority = obj.get("cpuPriority").and_then(|v| v.as_i64()).map(|n| n as i32);
+    let vm = crate::shared::is_vm_type(&inst_type);
+    let plan = match plan_id {
+        Some(id) => crate::services::models::find_plan_by_id(&st.db, id).await?,
+        None => None,
+    };
+    let defaults = plan.as_ref().map(|p| (p.cpu, p.cpu_allowance, p.cpu_priority)).unwrap_or((1, None, None));
+    let (cpu, cpu_allowance, cpu_priority) = parse_cpu_settings(obj, vm, defaults)?;
     let process_limit = obj.get("processLimit").and_then(|v| v.as_i64()).map(|n| n as i32);
     let memory = obj.get("memory").and_then(|v| v.as_i64()).unwrap_or(512).max(64) as i32;
     let swap = obj.get("swap").and_then(|v| v.as_i64()).unwrap_or(0).clamp(0, 65536) as i32;
@@ -219,14 +223,9 @@ async fn create_instance(
     assert_disk_limits(Some(disk_read), Some(disk_write), Some(disk_read_iops), Some(disk_write_iops))?;
     let bandwidth_in = obj.get("bandwidthIn").and_then(|v| v.as_i64()).unwrap_or(0).max(0) as i32;
     let bandwidth_out = obj.get("bandwidthOut").and_then(|v| v.as_i64()).unwrap_or(0).max(0) as i32;
-    let inherited = match plan_id {
-        Some(id) if !obj.contains_key("resourceProtection") => {
-            crate::services::models::find_plan_by_id(&st.db, id).await?.and_then(|p| p.resource_protection)
-        }
-        _ => None,
-    };
+    let inherited = plan.and_then(|p| p.resource_protection);
     let resource_protection = crate::services::protection::validate(
-        obj.get("resourceProtection").or(inherited.as_ref()), crate::shared::is_vm_type(&inst_type), cpu_allowance,
+        obj.get("resourceProtection").or(inherited.as_ref()), crate::shared::is_vm_type(&inst_type), cpu, cpu_allowance,
         [disk_read, disk_write], [bandwidth_in, bandwidth_out],
     )?;
     let traffic = obj.get("traffic").and_then(|v| v.as_i64()).unwrap_or(0).max(0) as i32;
@@ -354,7 +353,7 @@ async fn apply_instance_patch(
     st: &AppState,
     before: &InstanceRow,
     obj: &serde_json::Map<String, Value>,
-) -> Result<(bool, Option<String>), AppError> {
+) -> Result<(Option<Value>, Option<String>), AppError> {
     let hostname_in = obj.get("hostname").and_then(|v| v.as_str()).map(ToString::to_string);
     if let Some(ref hn) = hostname_in {
         validate_hostname(hn)?;
@@ -366,17 +365,9 @@ async fn apply_instance_patch(
     if disk < before.disk {
         return Err(AppError::bad_request(t("instance.diskShrink")));
     }
-    let cpu = obj.get("cpu").and_then(|v| v.as_i64()).map(|n| n as i32).unwrap_or(before.cpu);
-    let cpu_allowance = if obj.contains_key("cpuAllowance") {
-        obj.get("cpuAllowance").and_then(|v| v.as_i64()).map(|n| n as i32)
-    } else {
-        before.cpu_allowance
-    };
-    let cpu_priority = if obj.contains_key("cpuPriority") {
-        obj.get("cpuPriority").and_then(|v| v.as_i64()).map(|n| n as i32)
-    } else {
-        before.cpu_priority
-    };
+    let (cpu, cpu_allowance, cpu_priority) = parse_cpu_settings(
+        obj, crate::shared::is_vm_type(&before.r#type), (before.cpu, before.cpu_allowance, before.cpu_priority),
+    )?;
     let process_limit = if obj.contains_key("processLimit") {
         obj.get("processLimit").and_then(|v| v.as_i64()).map(|n| n as i32)
     } else {
@@ -392,7 +383,7 @@ async fn apply_instance_patch(
     let bandwidth_in = obj.get("bandwidthIn").and_then(|v| v.as_i64()).map(|n| n as i32).unwrap_or(before.bandwidth_in);
     let bandwidth_out = obj.get("bandwidthOut").and_then(|v| v.as_i64()).map(|n| n as i32).unwrap_or(before.bandwidth_out);
     let resource_protection = crate::services::protection::validate(
-        obj.get("resourceProtection").or(before.resource_protection.as_ref()), crate::shared::is_vm_type(&before.r#type), cpu_allowance,
+        obj.get("resourceProtection").or(before.resource_protection.as_ref()), crate::shared::is_vm_type(&before.r#type), cpu, cpu_allowance,
         [disk_read, disk_write], [bandwidth_in, bandwidth_out],
     )?;
     let traffic = obj.get("traffic").and_then(|v| v.as_i64()).map(|n| n as i32).unwrap_or(before.traffic);
@@ -506,11 +497,9 @@ async fn apply_instance_patch(
         }
     }
 
-    let need_apply = cpu != before.cpu
-        || cpu_allowance != before.cpu_allowance
-        || cpu_priority != before.cpu_priority
-        || process_limit != before.process_limit
-        || memory != before.memory
+    let cpu_changed = cpu != before.cpu || cpu_allowance != before.cpu_allowance
+        || cpu_priority != before.cpu_priority;
+    let other_changed = memory != before.memory
         || swap != before.swap
         || disk != before.disk
         || disk_read != before.disk_read
@@ -520,7 +509,10 @@ async fn apply_instance_patch(
         || bandwidth_in != before.bandwidth_in
         || bandwidth_out != before.bandwidth_out
         || throttle_rate != before.throttle_rate;
-    Ok((need_apply, hostname_in))
+    let limits = (cpu_changed || other_changed).then(|| json!({
+        "cpuOnly": !other_changed, "updateCores": cpu != before.cpu,
+    }));
+    Ok((limits, hostname_in))
 }
 
 async fn patch_instance(
@@ -539,12 +531,13 @@ async fn patch_instance(
     let node = find_node_by_id(&st.db, before.node_id)
         .await?
         .ok_or_else(|| AppError::not_found(t("node.notFound")))?;
-    let (need_apply, hostname_in) = apply_instance_patch(&st, &before, obj).await?;
+    let (limits, hostname_in) = apply_instance_patch(&st, &before, obj).await?;
     sync_instance_hostname(st.clone(), before.clone(), node, hostname_in);
-    if need_apply && !matches!(before.status.as_str(), "CREATING" | "DELETED" | "DELETING") {
+    if let Some(payload) = limits.filter(|_| !matches!(before.status.as_str(), "CREATING" | "DELETED" | "DELETING")) {
         enqueue_task(
             &st,
             EnqueueOptions::new(id, "APPLY_LIMITS")
+                .with_payload(payload)
                 .with_user(Some(admin.id))
                 .non_exclusive(),
         )
@@ -860,11 +853,12 @@ async fn post_batch(
                         return Err(AppError::bad_request(t("instance.deleted")));
                     }
                     let cfg_obj = body.config.as_ref().and_then(|v| v.as_object()).unwrap();
-                    let (need_apply, _) = apply_instance_patch(&st, inst, cfg_obj).await?;
-                    if need_apply && !matches!(inst.status.as_str(), "CREATING" | "DELETING") {
+                    let (limits, _) = apply_instance_patch(&st, inst, cfg_obj).await?;
+                    if let Some(payload) = limits.filter(|_| !matches!(inst.status.as_str(), "CREATING" | "DELETING")) {
                         enqueue_task(
                             &st,
                             EnqueueOptions::new(inst.id, "APPLY_LIMITS")
+                                .with_payload(payload)
                                 .with_user(Some(admin.id))
                                 .non_exclusive(),
                         )
@@ -1047,6 +1041,65 @@ async fn post_action(
     })))
 }
 
+#[derive(Deserialize)]
+struct GuestKsmRequest {
+    allow: bool,
+}
+
+// Store only in the PVE guest config. An absent allow-ksm uses PVE's default (on).
+async fn guest_ksm(st: &AppState, id: i32, change: Option<bool>) -> Result<Value, AppError> {
+    let inst = find_instance_by_id(&st.db, id).await?
+        .ok_or_else(|| AppError::not_found(t("instance.notFound")))?;
+    if !crate::shared::is_vm_type(&inst.r#type) || inst.vmid.is_none()
+        || !matches!(inst.status.as_str(), "RUNNING" | "STOPPED" | "SUSPENDED")
+    {
+        return Err(AppError::bad_request(t("err.badRequest")));
+    }
+    if change.is_some() && crate::services::tasks::has_active_task(&st.db, id).await? {
+        return Err(AppError::conflict(t("task.busy")));
+    }
+    let node = find_node_by_id(&st.db, inst.node_id).await?
+        .ok_or_else(|| AppError::not_found(t("node.notFound")))?;
+    let pve = st.pve.get(&node.to_conn()).await;
+    let rf = inst.pve_ref();
+    let remote = pve.get_instance(&rf).await?;
+    crate::services::spec::verify_pve_guest(&inst, &remote)?;
+    let current = match remote.config.get("allow-ksm") {
+        Some(v) => match crate::pve::types::value_to_string(v).as_str() {
+            "1" | "true" | "on" => true,
+            "0" | "false" | "off" => false,
+            _ => return Err(AppError::conflict(t("err.badRequest"))),
+        },
+        None => true,
+    };
+    if let Some(allow) = change.filter(|value| *value != current) {
+        let mut set = crate::pve::types::PveConfig::new();
+        set.insert("allow-ksm".into(), json!(i32::from(allow)));
+        if let Some(digest) = remote.config.get("digest") {
+            set.insert("digest".into(), digest.clone());
+        }
+        pve.update_config(&rf, set, &[]).await?;
+    }
+    Ok(json!({"allow": change.unwrap_or(current)}))
+}
+
+async fn get_guest_ksm(
+    State(st): State<AppState>, AdminUser(_): AdminUser, Path(id): Path<i32>,
+) -> Result<Json<Value>, AppError> {
+    Ok(Json(guest_ksm(&st, id, None).await?))
+}
+
+async fn put_guest_ksm(
+    State(st): State<AppState>, ctx: ReqCtx, AdminUser(admin): AdminUser,
+    Path(id): Path<i32>, Json(body): Json<GuestKsmRequest>,
+) -> Result<Json<Value>, AppError> {
+    let result = st.kv.with_app_lock(&format!("task-enqueue:{id}"), 30_000,
+        || guest_ksm(&st, id, Some(body.allow))).await?;
+    log_activity(&st, Some(&ctx.0.ip), Some(admin.id), "admin.instance_ksm",
+        Some(&format!("#{id} allow={}", body.allow))).await;
+    Ok(Json(result))
+}
+
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/api/admin/instances", get(list_instances).post(create_instance))
@@ -1059,5 +1112,6 @@ pub fn router() -> Router<AppState> {
                 .delete(admin_del_one),
         )
         .route("/api/admin/instances/{id}/actions", post(post_action))
+        .route("/api/admin/instances/{id}/ksm", get(get_guest_ksm).put(put_guest_ksm))
         .merge(admin_detail_router())
 }

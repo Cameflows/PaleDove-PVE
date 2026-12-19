@@ -219,23 +219,15 @@ function ResourceCard({ node }: { node: NodeDTO }) {
   const threads = r?.cpu.cores ?? 0;
   // 只使用在线 Agent 的数据（离线时最后一次上报仍会返回，但不再代表当前状态）
   const host = r?.host?.online ? r.host : null;
-  // CPU：优先使用上报程序的真实使用率，其次是 PVE 提供的负载，最后按实例监控估算
-  const cpuPct = !r
-    ? null
-    : host
-      ? host.cpu
-      : r.load && threads
-        ? (r.load.avg1 / threads) * 100
-        : cpuUsed !== null && threads
-          ? (cpuUsed / threads) * 100
-          : null;
-  const load = host ? host.load : r?.load ? [r.load.avg1, r.load.avg5, r.load.avg15] : null;
+  const cpuPct = r?.cpuPercent ?? host?.cpu ?? (cpuUsed !== null && threads ? (cpuUsed / threads) * 100 : null);
+  const load = r?.load ? [r.load.avg1, r.load.avg5, r.load.avg15] : host?.load;
+  const uptime = r?.uptime ?? host?.uptime;
   const cpuDetail = !r
     ? null
     : load
       ? [
           t('nodeDetail.loadValue', { a: load[0].toFixed(2), b: load[1].toFixed(2), c: load[2].toFixed(2), threads }),
-          host && t('nodeDetail.uptime', { value: formatUptime(host.uptime, t) }),
+          uptime != null && t('nodeDetail.uptime', { value: formatUptime(uptime, t) }),
         ]
           .filter(Boolean)
           .join(' · ')
@@ -273,7 +265,7 @@ function ResourceCard({ node }: { node: NodeDTO }) {
               pct={cpuPct}
               detail={
                 // 安装过上报程序但 2 分钟内没有上报：提示中断
-                !host && r.agentInstalled ? <span className="text-warning-text">{t('nodeDetail.agentStale')}</span> : cpuDetail
+                r.cpuPercent == null && !host && r.agentInstalled ? <span className="text-warning-text">{t('nodeDetail.agentStale')}</span> : cpuDetail
               }
               sold={a && t('nodeDetail.soldCpu', { n: a.cpu })}
             />

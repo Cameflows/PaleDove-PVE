@@ -56,6 +56,7 @@ export function resolveTargetTheme(target: string, site?: PublicConfigDTO | null
   }
   if (url.origin !== window.location.origin) return null;
   if (isBuiltinBypass(url.search)) return null;
+  if (document.documentElement.dataset.pdFallback && url.pathname === window.location.pathname) return null;
   const resolved = resolveThemeForPath(url.pathname, cfg.areaRules, {
     theme: cfg.theme,
     areas: cfg.themeAreas,

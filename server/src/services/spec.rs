@@ -332,38 +332,55 @@ pub fn container_security(privileged: bool, nesting: bool) -> PveConfig {
     cfg
 }
 
-/// PVE 原生 CPU 时间配额（cpulimit）：支持容器与虚拟机，0 表示不限制。
+/// Verify panel metadata before modifying a guest. A VMID can be reused on a node.
+pub fn verify_pve_guest(inst: &InstanceRow, remote: &crate::pve::types::PveInstance) -> Result<(), AppError> {
+    let (id, name) = crate::pve::types::parse_pve_metadata(Some(&remote.description));
+    if remote.template || inst.vmid != Some(remote.vmid)
+        || inst.pve_ref().guest_type != Some(remote.guest_type)
+        || id != Some(inst.id) || name.as_deref() != Some(inst.name.as_str())
+    {
+        return Err(AppError::conflict(t("limits.guestMismatch")));
+    }
+    Ok(())
+}
+
+/// PVE accepts fractional core equivalents. Only an unset allowance is unlimited.
 pub fn cpu_limit_value(cpu: i32, cpu_allowance: Option<i32>) -> f64 {
     match cpu_allowance {
-        Some(a) if a > 0 && a < 100 => {
-            let v = ((cpu * a) as f64 / 100.0 * 100.0).round() / 100.0;
-            v.max(0.05)
-        }
+        Some(pct @ 1..=100) => f64::from(cpu) * f64::from(pct) / 100.0,
         _ => 0.0,
     }
 }
 
-/// PVE CPU 调度权重（cpuunits，cgroup v2 取值 1~10000，默认 100）：由优先级 0~10 换算
+/// Panel priority 0..10 maps to cgroup v2 weights 1, 10, ..., 100.
 pub fn cpu_units_value(cpu_priority: Option<i32>) -> i32 {
-    match cpu_priority {
-        None => 100,
-        Some(p) => (p * 10).max(1),
-    }
+    (cpu_priority.unwrap_or(10).clamp(0, 10) * 10).max(1)
 }
 
-pub fn vm_cpu_quota_usec(inst_type: &str, cpu: i32, cpu_allowance: Option<i32>) -> Option<i64> {
-    if !is_vm_type(inst_type) {
-        return None;
-    }
-    let a = cpu_allowance.filter(|&x| x > 0)?;
-    Some((a as i64 * cpu as i64 * 10_000).max(10_000))
-}
+pub type CpuSettings = (i32, Option<i32>, Option<i32>);
 
-pub fn vm_cpu_weight(inst_type: &str, cpu_priority: Option<i32>) -> Option<i32> {
-    if !is_vm_type(inst_type) {
-        return None;
+/// Shared validation for plan/instance creation and partial (including batch) updates.
+pub fn parse_cpu_settings(
+    obj: &serde_json::Map<String, Value>,
+    vm: bool,
+    (cores, allowance, priority): CpuSettings,
+) -> Result<CpuSettings, AppError> {
+    let invalid = |key: &str| AppError::bad_request(t_vars("err.invalidField", &[("field", key)]));
+    let number = |key: &str, old: Option<i32>, min, max| -> Result<Option<i32>, AppError> {
+        match obj.get(key) {
+            None => Ok(old),
+            Some(Value::Null) => Ok(None),
+            Some(v) => v.as_i64().and_then(|n| i32::try_from(n).ok())
+                .filter(|n| (min..=max).contains(n)).map(Some).ok_or_else(|| invalid(key)),
+        }
+    };
+    let cores = number("cpu", Some(cores), 1, 256)?.ok_or_else(|| invalid("cpu"))?;
+    let allowance = number("cpuAllowance", allowance, 1, 100)?;
+    let priority = number("cpuPriority", priority, 0, crate::shared::CPU_PRIORITY_MAX)?;
+    if vm && cpu_limit_value(cores, allowance) > 128.0 {
+        return Err(AppError::bad_request(t("limits.qemuCpu")));
     }
-    Some((cpu_priority? * 10).max(1))
+    Ok((cores, allowance, priority))
 }
 
 /// PVE 开机自启（onboot）：暂停或 NEVER 为 0，其余为 1

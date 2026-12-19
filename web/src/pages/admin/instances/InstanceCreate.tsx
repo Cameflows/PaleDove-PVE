@@ -10,7 +10,6 @@ import {
   isPublicIpv4Mode,
   hasIpv6Mode,
   IPV6_COUNT_MAX,
-  PROCESS_LIMIT_MIN,
   isVmType,
   nodeAllowsImage,
   type AdminImageDTO,
@@ -342,7 +341,6 @@ export function InstanceCreateForm({ fixedNodeId, initialNodeId = 0, cancelTo }:
       [f.limits.diskRead, 0, f.limits.diskReadUnit === 'MB' ? 100_000 : 10_000_000],
       [f.limits.diskWrite, 0, f.limits.diskWriteUnit === 'MB' ? 100_000 : 10_000_000],
     ];
-    if (!isVmType(f.type)) optionalLimits.push([f.limits.processLimit, PROCESS_LIMIT_MIN, 1_000_000]);
     numericFields.push(...optionalLimits.filter(([value]) => !!value.trim()));
     if (numericFields.some(([value, min, max]) => !value.trim() || !Number.isInteger(Number(value)) || Number(value) < min || (max != null && Number(value) > max)))
       return configError('instCreate.invalidNumber');
@@ -531,7 +529,7 @@ export function InstanceCreateForm({ fixedNodeId, initialNodeId = 0, cancelTo }:
                 </FormSection>
 
                 <FormSection title={t('plans.section.limits')} description={t('plans.section.limitsDesc')} className="lg:grid-cols-1 lg:gap-3">
-                  <div className="grid grid-cols-2 gap-3 sm:grid-cols-3"><LimitFields value={f.limits} onChange={(limits) => update({ limits })} type={f.type} hints={false} /></div>
+                  <div className="grid grid-cols-2 gap-3"><LimitFields cores={f.cpu} value={f.limits} onChange={(limits) => update({ limits })} type={f.type} hints={false} /></div>
                 </FormSection>
 
                 <FormSection title={t('instCreate.placement')} className="lg:grid-cols-1 lg:gap-3">

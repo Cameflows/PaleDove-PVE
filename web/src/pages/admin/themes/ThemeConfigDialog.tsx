@@ -1,7 +1,9 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { useEffect, useMemo, useState } from 'react';
+import { useMemo, useRef, useState } from 'react';
+import { Download, RotateCcw, Upload } from 'lucide-react';
 import {
   defaultManagedFieldValue,
+  THEME_CUSTOM_HTML_LIMIT,
   isThemeResourceField,
   parseThemeResourceIds,
   parseThemeSelectOptions,
@@ -14,6 +16,7 @@ import {
 } from '../../../shared/index';
 import { Button } from '@/components/ui/button';
 import { Modal } from '@/components/ui/dialog';
+import { useConfirm } from '@/components/ui/confirm';
 import { Input, Textarea } from '@/components/ui/input';
 import { ErrorState, FormRow, PageLoading, Switch } from '@/components/ui/misc';
 import { MultiSelect, Select } from '@/components/ui/select';
@@ -25,18 +28,16 @@ import { toast } from '@/lib/toast';
 function sanitizeTextboxHtml(raw: string): string {
   if (typeof DOMParser === 'undefined') return '';
   const doc = new DOMParser().parseFromString(raw, 'text/html');
-  for (const bad of doc.querySelectorAll('script, iframe, object, embed, form, meta, link, style, base')) {
-    bad.remove();
-  }
+  const tags = new Set(['A', 'B', 'BR', 'CODE', 'EM', 'I', 'LI', 'OL', 'P', 'PRE', 'SMALL', 'SPAN', 'STRONG', 'UL']);
   for (const el of doc.body.querySelectorAll('*')) {
-    for (const attr of [...el.attributes]) {
-      const name = attr.name.toLowerCase();
-      const val = attr.value.trim().toLowerCase();
-      if (name.startsWith('on') || ((name === 'href' || name === 'src') && (val.startsWith('javascript:') || val.startsWith('data:text/html')))) {
-        el.removeAttribute(attr.name);
-      }
+    if (!tags.has(el.tagName)) {
+      el.replaceWith(doc.createTextNode(el.textContent || ''));
+      continue;
     }
-    if (el.tagName === 'A') {
+    const href = el.getAttribute('href')?.trim();
+    for (const attr of [...el.attributes]) el.removeAttribute(attr.name);
+    if (el.tagName === 'A' && href && /^(https?:\/\/|\/(?![\/\\]))/i.test(href)) {
+      el.setAttribute('href', href);
       el.setAttribute('target', '_blank');
       el.setAttribute('rel', 'noopener noreferrer');
     }
@@ -75,10 +76,11 @@ export function ThemeConfigDialog({
     enabled: open && !!theme && !theme.builtin && cfgType === 'managed',
   });
 
-  const [values, setValues] = useState<Record<string, unknown>>({});
-  useEffect(() => {
-    if (settingsQuery.data?.values) setValues(settingsQuery.data.values);
-  }, [settingsQuery.data]);
+  const confirm = useConfirm();
+  const fileInput = useRef<HTMLInputElement>(null);
+  const [draft, setValues] = useState<Record<string, unknown> | null>(null);
+  const values = draft ?? settingsQuery.data?.values ?? {};
+  const dirty = !!draft && JSON.stringify(values) !== JSON.stringify(settingsQuery.data?.values);
 
   const save = useMutation({
     mutationFn: (payload: Record<string, unknown>) =>
@@ -113,7 +115,70 @@ export function ThemeConfigDialog({
     [fields, locale],
   );
 
-  const setField = (key: string, val: unknown) => setValues((prev) => ({ ...prev, [key]: val }));
+  const setField = (key: string, val: unknown) => setValues({ ...values, [key]: val });
+  const close = async () => {
+    if (save.isPending) return;
+    if (dirty && !await confirm({ title: t('common.unsaved'), description: t('themeAdmin.discard'), danger: true })) return;
+    onOpenChange(false);
+  };
+  const reset = () => setValues(Object.fromEntries(fields.flatMap((f) =>
+    f.key ? [[f.key, defaultManagedFieldValue(f, true)]] : [])));
+
+  const validate = (source: Record<string, unknown>) => {
+    for (const field of fields) {
+      if (!field.key) continue;
+      const value = source[field.key];
+      let valid = true;
+      if (isThemeResourceField(field.type)) {
+        const ids = parseThemeResourceIds(value);
+        const list = resources[field.type];
+        let raw: unknown = value;
+        if (typeof raw === 'string') {
+          try { raw = JSON.parse(raw); } catch { raw = null; }
+        }
+        valid = Array.isArray(raw) && raw.length === ids.length && (!field.required || ids.length > 0)
+          && ids.every((id) => list.some((r) => r.id === id));
+      } else if (field.type === 'switch') valid = typeof value === 'boolean';
+      else if (field.type === 'number') valid = typeof value === 'number' && Number.isFinite(value);
+      else if (field.type === 'select') valid = typeof value === 'string' && parseThemeSelectOptions(field.options).includes(value);
+      else {
+        valid = typeof value === 'string' && (!field.required || !!value.trim()) && new Blob([value]).size <= THEME_CUSTOM_HTML_LIMIT;
+        if (field.type === 'color' && value) valid &&= /^#(?:[a-f0-9]{3,4}|[a-f0-9]{6}|[a-f0-9]{8})$/i.test(String(value));
+      }
+      if (!valid) {
+        toast.error(t('themeAdmin.invalidField', { field: resolveThemeText(field.name, locale) || field.key }));
+        return false;
+      }
+    }
+    return true;
+  };
+  const exportFile = () => {
+    if (!validate(values)) return;
+    const blob = new Blob([JSON.stringify({ short, version: theme?.version, values }, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = short + '-settings.json';
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  };
+  const importFile = async (file?: File) => {
+    if (!file) return;
+    try {
+      if (file.size > 2 * 1024 * 1024) throw new Error();
+      const input = JSON.parse(await file.text());
+      if (input?.short !== short || !input.values || typeof input.values !== 'object' || Array.isArray(input.values)) throw new Error();
+      const next = { ...values };
+      const matching = fields.filter((f) => f.key && Object.hasOwn(input.values, f.key));
+      if (!matching.length) throw new Error();
+      for (const f of matching) next[f.key!] = input.values[f.key!];
+      if (!validate(next)) return;
+      setValues(next);
+      toast.success(t('themeAdmin.imported'));
+    } catch {
+      toast.error(t('themeAdmin.badImport'));
+    }
+  };
 
   const renderManagedField = (field: ThemeManagedField, idx: number) => {
     const label = resolveThemeText(field.name, locale);
@@ -174,8 +239,9 @@ export function ThemeConfigDialog({
           <Input
             type="number"
             className="max-w-44"
+            step="any"
             value={String(current ?? 0)}
-            onChange={(e) => setField(key, e.target.value === '' ? 0 : Number(e.target.value))}
+            onChange={(e) => setField(key, e.target.value === '' ? '' : Number(e.target.value))}
           />
         </FormRow>
       );
@@ -256,15 +322,15 @@ export function ThemeConfigDialog({
   return (
     <Modal
       open={open}
-      onOpenChange={onOpenChange}
+      onOpenChange={(v) => !v && void close()}
       title={titleText}
       description={theme ? `${theme.short}${theme.version && theme.version !== 'builtin' ? ` · v${theme.version}` : ''}` : undefined}
       size={cfgType === 'raw' ? '2xl' : 'xl'}
       footer={
         cfgType === 'managed' ? (
           <>
-            <Button onClick={() => onOpenChange(false)}>{t('common.cancel')}</Button>
-            <Button variant="primary" loading={save.isPending} onClick={() => save.mutate(values)}>
+            <Button onClick={() => void close()} disabled={save.isPending}>{t('common.cancel')}</Button>
+            <Button variant="primary" disabled={!dirty || !settingsQuery.data || !!settingsQuery.error} loading={save.isPending} onClick={() => validate(values) && save.mutate(values)}>
               {t('common.save')}
             </Button>
           </>
@@ -287,6 +353,17 @@ export function ThemeConfigDialog({
         <p className="py-6 text-center text-sm text-fg-3">{t('themeAdmin.emptyConfig')}</p>
       ) : (
         <div>
+          <div className="mb-3 flex flex-wrap items-center gap-2">
+            <input ref={fileInput} hidden type="file" accept=".json,application/json" onChange={(e) => {
+              void importFile(e.target.files?.[0]);
+              e.target.value = '';
+            }} />
+            <Button size="sm" icon={<Upload />} onClick={() => fileInput.current?.click()}>{t('themeAdmin.import')}</Button>
+            <Button size="sm" icon={<Download />} onClick={exportFile}>{t('themeAdmin.export')}</Button>
+            <Button size="sm" variant="ghost" icon={<RotateCcw />} onClick={reset}>{t('themeAdmin.defaults')}</Button>
+            {dirty && <Button size="sm" variant="ghost" onClick={() => setValues(null)}>{t('themeAdmin.revert')}</Button>}
+          </div>
+          <p className="mb-3 text-xs text-fg-3">{t('themeAdmin.publicValues')}</p>
           {sections.length > 1 && (
             <div className="mb-4 flex flex-wrap gap-1.5 border-b border-line pb-3">
               {sections.map((sec) => (

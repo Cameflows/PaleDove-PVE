@@ -154,7 +154,63 @@ pub struct HttpPveClient {
     by_name: RwLock<HashMap<String, CachedGuest>>,
 }
 
+// PVE may encode VMIDs and /proc counters as decimal strings.
+fn nonnegative_integer(v: &Value) -> Option<i64> {
+    v.as_i64().filter(|n| *n >= 0).or_else(|| {
+        let s = v.as_str()?;
+        s.bytes().all(|b| b.is_ascii_digit()).then(|| s.parse().ok()).flatten()
+    })
+}
+
+fn summary_vmid(v: &Value) -> Option<i32> {
+    i32::try_from(nonnegative_integer(v.get("vmid")?)?).ok().filter(|n| *n > 0)
+}
+
+fn device_name(g: &PveInstanceFull, index: usize) -> String {
+    let prefix = if g.guest_type == PveGuestType::Qemu { "tap" } else { "veth" };
+    format!("{prefix}{}i{index}", g.vmid)
+}
+
+fn needs_netstat(g: &PveInstanceFull) -> bool {
+    !g.template && g.status == "Running" && g.config.contains_key("net0") &&
+        (0..2).any(|i| g.config.contains_key(&format!("net{i}"))
+            && !g.state.as_ref().and_then(|s| s.nic_bytes.as_ref())
+                .is_some_and(|m| m.contains_key(&device_name(g, i))))
+}
+
 impl HttpPveClient {
+    // /netstat is one node-wide read (Sys.Audit). Use a single complete
+    // sample per guest. Never substitute aggregate counters that include VPC.
+    async fn supplement_nics(&self, guests: &mut [PveInstanceFull]) {
+        if !guests.iter().any(needs_netstat) {
+            return;
+        }
+        let rows = self.call(reqwest::Method::GET, &self.node_path("/netstat"), None).await;
+        let mut samples = HashMap::new();
+        if let Ok(Value::Array(rows)) = rows {
+            for row in rows {
+                let Some(vmid) = summary_vmid(&row) else { continue };
+                let index = match row.get("dev").and_then(Value::as_str) {
+                    Some("net0") => 0,
+                    Some("net1") => 1,
+                    _ => continue,
+                };
+                let bytes = row.get("in").and_then(nonnegative_integer)
+                    .zip(row.get("out").and_then(nonnegative_integer)).map(|(rx, tx)| [rx, tx]);
+                // An ambiguous or malformed interface invalidates this sample.
+                samples.entry((vmid, index)).and_modify(|v| *v = None).or_insert(bytes);
+            }
+        }
+        for g in guests.iter_mut().filter(|g| needs_netstat(g)) {
+            let counters = (0..2).filter(|i| g.config.contains_key(&format!("net{i}")))
+                .map(|i| Some((device_name(g, i), (*samples.get(&(g.vmid, i))?)?)))
+                .collect::<Option<HashMap<_, _>>>();
+            if let Some(state) = g.state.as_mut() {
+                state.nic_bytes = counters;
+            }
+        }
+    }
+
     pub fn new(
         endpoint: String,
         pve_node: String,
@@ -502,7 +558,7 @@ impl HttpPveClient {
         cfg: PveConfig,
         addresses: Vec<PveNetworkAddress>,
     ) -> PveInstanceFull {
-        let vmid = summary.get("vmid").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+        let vmid = summary_vmid(summary).unwrap_or(0);
         let description = cfg.get("description").map(value_to_string).unwrap_or_default();
         let (_, panel_name) = parse_pve_metadata(Some(&description));
         let fallback_name = match gt {
@@ -590,8 +646,8 @@ impl HttpPveClient {
             disk_write_bytes: summary.get("diskwrite").and_then(Value::as_i64),
             nic_bytes: summary.get("nics").and_then(Value::as_object).map(|map| {
                 map.iter().filter_map(|(key, nic)| {
-                    let rx = nic.get("netin")?.as_i64().filter(|v| *v >= 0)?;
-                    let tx = nic.get("netout")?.as_i64().filter(|v| *v >= 0)?;
+                    let rx = nonnegative_integer(nic.get("netin")?)?;
+                    let tx = nonnegative_integer(nic.get("netout")?)?;
                     Some((key.clone(), [rx, tx]))
                 }).collect()
             }),
@@ -957,6 +1013,9 @@ impl PveApi for HttpPveClient {
             })
             .collect();
         Ok(PveResources {
+            cpu_percent: status.get("cpu").and_then(|v| v.as_f64().or_else(|| v.as_str()?.parse().ok()))
+                .filter(|n| (0.0..=1.0).contains(n)).map(|n| n * 100.0),
+            ksm_shared: status.pointer("/ksm/shared").and_then(nonnegative_integer),
             cpu: PveCpuInfo {
                 total: cpus,
                 sockets,
@@ -1185,7 +1244,7 @@ impl PveApi for HttpPveClient {
         for (gt, list) in [(PveGuestType::Lxc, lxc), (PveGuestType::Qemu, qemu)] {
             if let Some(arr) = list.as_array() {
                 for summary in arr {
-                    let vmid = summary.get("vmid").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+                    let Some(vmid) = summary_vmid(summary) else { continue };
                     let cfg_val = self
                         .call(reqwest::Method::GET, &self.guest_path(gt, vmid, "/config"), None)
                         .await
@@ -1197,6 +1256,9 @@ impl PveApi for HttpPveClient {
                     out.push(self.normalize_instance(gt, summary, cfg, Vec::new()).await);
                 }
             }
+        }
+        if full {
+            self.supplement_nics(&mut out).await;
         }
         Ok(out)
     }
@@ -1257,7 +1319,8 @@ impl PveApi for HttpPveClient {
                 }
             }
         }
-        let full = self.normalize_instance(g.guest_type, &status, cfg, addresses).await;
+        let mut full = self.normalize_instance(g.guest_type, &status, cfg, addresses).await;
+        self.supplement_nics(std::slice::from_mut(&mut full)).await;
         Ok(full.state.unwrap())
     }
 
@@ -1341,14 +1404,11 @@ impl PveApi for HttpPveClient {
                 if let (Some(root_val), Some(lim)) = (cloned.get(&root_key), req.disk_limits.as_ref()) {
                     patch.insert(root_key.clone(), json!(replace_disk_io(&value_to_string(root_val), Some(lim))));
                 }
-                self.call(
-                    reqwest::Method::PUT,
-                    &self.guest_path(PveGuestType::Qemu, req.vmid, "/config"),
-                    Some(Value::Object(patch)),
-                )
-                .await?;
                 let rf = PveRef { vmid: Some(req.vmid), name: req.name.clone(), guest_type: Some(PveGuestType::Qemu) };
-                let _ = self.resize_disk(&rf, &root_key, req.disk_gb).await;
+                // A multi-socket template must not multiply the requested vCPU count.
+                patch.insert("sockets".into(), json!(1));
+                self.update_config(&rf, patch.into_iter().collect(), &[]).await?;
+                self.resize_disk(&rf, &root_key, req.disk_gb).await?;
                 self.remember(req.vmid, &req.name, PveGuestType::Qemu).await;
                 if req.start {
                     self.set_state(&rf, "start", false, 60).await?;
@@ -1378,7 +1438,7 @@ impl PveApi for HttpPveClient {
                 let upid = self.call(reqwest::Method::POST, &self.node_path("/qemu"), Some(Value::Object(body))).await?;
                 self.wait_task(upid.as_str().unwrap_or(""), 1800).await?;
                 let rf = PveRef { vmid: Some(req.vmid), name: req.name.clone(), guest_type: Some(PveGuestType::Qemu) };
-                let _ = self.resize_disk(&rf, "scsi0", req.disk_gb).await;
+                self.resize_disk(&rf, "scsi0", req.disk_gb).await?;
                 self.remember(req.vmid, &req.name, PveGuestType::Qemu).await;
                 if req.start {
                     self.set_state(&rf, "start", false, 60).await?;
@@ -1400,12 +1460,15 @@ impl PveApi for HttpPveClient {
         if body.is_empty() {
             return Ok(());
         }
-        self.call(
+        let result = self.call(
             reqwest::Method::PUT,
             &self.guest_path(g.guest_type, g.vmid, "/config"),
             Some(Value::Object(body)),
         )
         .await?;
+        if let Some(upid) = result.as_str().filter(|id| id.starts_with("UPID:")) {
+            self.wait_task(upid, 600).await?;
+        }
         if let Some(desc) = set.get("description").and_then(|v| v.as_str()) {
             let (_, pname) = parse_pve_metadata(Some(desc));
             if let Some(name) = pname {

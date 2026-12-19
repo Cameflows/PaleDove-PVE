@@ -47,7 +47,7 @@ use crate::services::agent::ping::product_ping;
 use crate::services::billing::sale_nodes;
 use crate::services::popups::public_popups;
 use crate::services::themes::{
-    classify_theme_area, get_active_theme_runtime, get_public_theme_info, render_entry_html,
+    classify_theme_area, get_active_theme_runtime, get_public_theme_info, render_with_settings, ThemeStateSettings,
     resolve_safe_static_file, resolve_theme_area_entry_path, resolve_theme_for_path,
     resolve_theme_static_root, DEFAULT_THEME_SHORT, THEME_BUILTIN_COOKIE,
 };
@@ -78,6 +78,7 @@ async fn get_public_config(
         obj.insert("themeExcludeRoutes".into(), theme_info["excludeRoutes"].clone());
         obj.insert("themeSettings".into(), theme_info["settings"].clone());
         obj.insert("theme_settings".into(), theme_info["theme_settings"].clone());
+        obj.insert("appearanceCss".into(), theme_info["appearanceCss"].clone());
         obj.insert("customTitle".into(), theme_info["customTitle"].clone());
         obj.insert("customDescription".into(), theme_info["customDescription"].clone());
         obj.insert("popups".into(), popups);
@@ -179,7 +180,7 @@ async fn serve_theme_static(
         HeaderValue::from_static(if hit.immutable {
             "public, max-age=31536000, immutable"
         } else {
-            "public, max-age=300"
+            "no-cache"
         }),
     );
     if let Ok(ct) = HeaderValue::from_str(hit.mime_type) {
@@ -394,6 +395,7 @@ async fn spa_and_theme_fallback(
                             "no-cache"
                         }),
                     );
+                    h.append(axum::http::header::VARY, HeaderValue::from_static("Referer, Cookie"));
                     if let Ok(ct) = HeaderValue::from_str(hit.mime_type) {
                         h.insert(CONTENT_TYPE, ct);
                     }
@@ -415,18 +417,26 @@ async fn spa_and_theme_fallback(
         None
     };
 
-    let html_res = if let Some(disk) = target_disk {
-        let entry_path = resolve_theme_area_entry_path(disk, area);
-        render_entry_html(&st, &entry_path, Some(area), Some(&disk.short)).await
-    } else if builtin_ready {
-        let entry_path = web_dist.unwrap().join("index.html");
-        render_entry_html(&st, &entry_path, Some(area), Some(DEFAULT_THEME_SHORT)).await
-    } else {
-        return json_not_found();
-    };
+    let mut html_res = None;
+    if let Some(disk) = target_disk {
+        if let Some(entry) = resolve_theme_area_entry_path(disk, area).await {
+            html_res = render_with_settings(&st, &entry, Some(area), Some(&disk.short), &runtime.state).await.ok();
+        }
+    }
+    if html_res.is_none() && builtin_ready {
+        let entry = web_dist.unwrap().join("index.html");
+        let clean = ThemeStateSettings::default();
+        let settings = if builtin_bypass { &clean } else { &runtime.state };
+        html_res = render_with_settings(&st, &entry, Some(area), Some(DEFAULT_THEME_SHORT), settings).await.ok();
+        if target_disk.is_some() {
+            if let Some(html) = html_res.as_mut() {
+                *html = html.replacen("<html", "<html data-pd-fallback=\"1\"", 1);
+            }
+        }
+    }
 
     match html_res {
-        Ok(html) => {
+        Some(html) => {
             let mut res = if method == Method::HEAD {
                 StatusCode::OK.into_response()
             } else {
@@ -438,14 +448,14 @@ async fn spa_and_theme_fallback(
                     h.append(name, v);
                 }
             }
-            h.insert(CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+            h.insert(CACHE_CONTROL, HeaderValue::from_static("private, no-store"));
             h.insert(
                 CONTENT_TYPE,
                 HeaderValue::from_static("text/html; charset=utf-8"),
             );
             res
         }
-        Err(_) => json_not_found(),
+        None => json_not_found(),
     }
 }
 

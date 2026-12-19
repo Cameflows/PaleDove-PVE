@@ -78,12 +78,14 @@ export interface ThemeManifest {
 
 export interface ThemeAreaRouteRule {
   theme: string;
+  entry?: string;
   routes: string[];
   excludeRoutes: string[];
 }
 
 /** 持久化在 Setting 表 themes 键下的全局主题状态 */
 export interface ThemeStateSettings {
+  appearance?: BuiltinAppearance;
   active: string;
   /** 管理员对当前启用主题接管区域的覆盖；null 表示遵循主题自身声明 */
   activeAreasOverride: ThemeArea[] | null;
@@ -127,7 +129,22 @@ export interface ThemeResourceItem {
   subtitle?: string;
 }
 
+export interface BuiltinAppearance {
+  accent: string;
+  radius: number | null;
+  areas: ThemeArea[];
+}
+
+export interface ThemePackageInfo extends Pick<ThemeItemDTO, 'short' | 'name' | 'areas' | 'assignedAreas'> {
+  version: string | null;
+  replaces: string | null;
+  revision: string;
+  files: number;
+  bytes: number;
+}
+
 export interface AdminThemesDTO {
+  appearance: BuiltinAppearance;
   active: string;
   activeAreas: ThemeArea[];
   activeAreasOverride: ThemeArea[] | null;

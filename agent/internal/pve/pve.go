@@ -34,7 +34,6 @@ type GuestEntry struct {
 // Client 访问本机 Proxmox VE 信息；路径与命令执行器可在单元测试中替换。
 type Client struct {
 	EtcPveLocal string
-	RunQemuDir  string
 	Run         func(ctx context.Context, name string, args ...string) ([]byte, error)
 
 	versionMu    sync.Mutex
@@ -45,7 +44,6 @@ type Client struct {
 func New() *Client {
 	return &Client{
 		EtcPveLocal: "/etc/pve/local",
-		RunQemuDir:  "/var/run/qemu-server",
 		Run:         runCmd,
 	}
 }
@@ -290,25 +288,6 @@ func ExtractConfigIPs(cfg map[string]string) []string {
 		}
 	}
 	return ips
-}
-
-// QemuPID 读取运行中 KVM 虚拟机的 QEMU 进程 PID，未运行时返回 0。
-func (c *Client) QemuPID(vmid int) (int, error) {
-	if vmid < 100 {
-		return 0, fmt.Errorf("invalid vmid %d", vmid)
-	}
-	data, err := os.ReadFile(filepath.Join(c.RunQemuDir, strconv.Itoa(vmid)+".pid"))
-	if err != nil {
-		if os.IsNotExist(err) {
-			return 0, nil
-		}
-		return 0, err
-	}
-	pid, err := strconv.Atoi(strings.TrimSpace(string(data)))
-	if err != nil || pid <= 0 {
-		return 0, nil
-	}
-	return pid, nil
 }
 
 // GuestState 通过 pvesh 读取实例的实时状态，并转换为面板期望的 PveInstanceState JSON 结构。

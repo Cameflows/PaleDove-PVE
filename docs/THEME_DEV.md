@@ -144,9 +144,9 @@ PaleDove 将全部前端路由划分为四个独立区域：
 - `console` → `CloudConsolePro`（自定义用户控制台）
 - `admin` → `default`（保留系统内置管理后台，或指定为 `AdminPro`）
 
-当页面在不同区域间跳转时，请根据 `/api/public/config` 返回的 `areaThemes` 决定跳转方式：
-- 目标区域仍归属当前主题（`areaThemes[targetArea] === YOUR_SHORT`）：使用前端 SPA 路由无刷新切换。
-- 目标区域归属其他主题或系统内置前端（`areaThemes[targetArea] !== YOUR_SHORT`）：使用 `window.location.assign(targetPath)` 执行整页跳转，服务端会自动返回对应区域的入口 HTML。
+保存区域时只提交有变化的键。例如 `{"areaThemes":{"auth":"AuroraStore","admin":"default"}}` 会保留当前的前台和控制台。用 `PUT /api/admin/themes/active` 提交 `{"short":"default"}` 可以一次恢复全部区域。内置外观和全局代码各自独立保存。
+
+跨区跳转时应按 `/api/public/config` 的 `areaRules` 判定目标路径。先排除 `excludeRoutes`，再检查非空的 `routes`。只有目标路径仍由本主题接管且 `entry` 与当前入口一致时，才使用 SPA 路由。主题、入口改变或目标路径被排除时，用 `window.location.assign(targetPath)` 整页加载。示例主题提供了完整的判定逻辑。
 
 > **局部回退技巧**：如果您的自定义用户控制台暂未重写网页终端或 VNC，只需在清单里配置 `"excludeRoutes": ["/console/terminal"]`，该路径就会无缝交由内置终端页面渲染，其余控制台页面仍由您的主题接管。
 
@@ -156,7 +156,7 @@ PaleDove 将全部前端路由划分为四个独立区域：
 
 - 直接访问 `https://你的面板域名/__builtin/admin/themes`（系统会写入 1 小时有效的 `pd_builtin_ui=1` Cookie 并重定向至内置后台）
 - 在任意 URL 后附加 `?__builtin=1`（如 `/admin/themes?__builtin=1`）进入内置安全模式
-- 排查恢复后，点击页面顶部安全模式横幅的「退出安全模式」，或访问 `?__builtin=0` / 切回 `default` 主题即可退出
+- 安全模式仅影响当前浏览器，跳过自定义主题、内置外观覆盖和全局注入，不会清除配置。修复后点击顶部横幅的「退出安全模式」或访问 `?__builtin=0`。若错误来自全局代码，请先清空相应字段并保存。
 
 **强烈建议**：凡是接管 `admin` 区域的自定义主题，都应在侧边栏或主题页保留一个 `<a href="/__builtin/admin/themes">切换到内置后台</a>` 快捷逃生入口。
 
@@ -172,7 +172,13 @@ PaleDove 将全部前端路由划分为四个独立区域：
 | `"raw"` | 非空 HTML 字符串 | 在后台弹窗通过同源 `<iframe>` 加载自定义配置页，可调用 `POST /api/admin/themes/:short/settings` 或 `POST /api/admin/theme/settings?theme=<short>` 保存配置 |
 | `"redirect"` | 站内相对路径 | 点击「主题配置」时跳转到站点根路径下的专属配置页（如 `"theme-studio"` → `/theme-studio`） |
 
-> **多主题混搭读取自身配置**：当站点按区域启用了多个主题包时，建议主题启动时请求 `GET /api/public/theme?short=你的短标识`（或 `?area=public|console|admin`），确保始终读取到本主题自己的 `settings`，避免受其他区域主主题影响。
+在「主题管理」上传 ZIP 时，面板先校验文件和清单，显示压缩包内容统计及同名主题当前接管的区域。ZIP 最大 50 MiB，解压后最大 120 MiB，最多 1000 个条目。只放一份清单，避免大小写重名路径和符号链接。入口必须是非空 UTF-8 文件，本地预览图必须随包提供。同名升级先校验暂存目录，再替换旧目录，安装失败时恢复原目录。相同模式下保留配置，大小写变化会同步更新区域引用。
+
+点击「预览」可切换四个区域的桌面和手机视图，无需先启用。预览页映射到对应区域路径，设置 `document.documentElement.dataset.pdPreview === '1'`，不会改写站点分配或安全模式 Cookie。示例主题会阻止预览中的写请求。**只安装、预览可信代码**。第三方预览与 raw 配置页运行在面板同源下，可使用当前登录会话访问真实接口。包结构校验无法验证脚本安全性。
+
+`managed` 支持恢复默认值、撤销和 JSON 导入导出。导出文件含 `short`、`version`、`values`。导入文件最大 2 MiB，只加载相同短标识且在当前清单中存在的字段，确认保存后才生效。升级前建议先导出配置。`raw` 与 `redirect` 共用独立的 JSON 对象，保存时直接提交完整对象，最多 50,000 字节。它们与 managed 的值分开存储。
+
+> **多主题混搭读取自身配置**：当站点按区域启用了多个主题包时，建议主题启动时请求 `GET /api/public/theme?short=你的短标识`（或 `?area=public|auth|console|admin`），确保始终读取到本主题自己的 `settings`，避免受其他区域主主题影响。
 
 ### 推荐的主页样式与 UI 可配置字段设计
 
@@ -226,20 +232,22 @@ PaleDove 将全部前端路由划分为四个独立区域：
 | `plans` | 在售套餐多选器 | `"[]"` | `number[]`（自动过滤已停用项） |
 | `nodes` | 启用宿主机多选器 | `"[]"` | `number[]`（自动过滤已停用项） |
 
-> **安全提醒**：`managed` 配置值会通过 `/api/public/config` 和 `/api/public/theme` 对访客公开，切勿在其中保存私钥、Token 或管理员敏感凭据。
+> **安全提醒** 所有模式的配置值都可通过公开接口读取。即使某个包未分配区域，访客也可用 `?short=...` 获取其设置。切勿存放凭据和私密数据。
 
 ---
 
 ## 5. `index.html` 模板注入、按区域自定义 CSS 与 `pd-*` 语义类名
 
-服务端输出任何主题或内置前端的入口 HTML 时，均会自动执行以下注入与替换：
+「内置主题外观」支持浅色和深色效果预览。强调色使用六位十六进制颜色，留空沿用系统主题。圆角范围为 0–20 px，`null` 表示使用默认值。外观只作用于选中的内置区域。`/api/public/config` 返回 `appearanceCss`。全局 CSS、头部和底部 HTML 各限 50,000 字节，标题和描述分别限 120 和 500 个字符。保存代码后刷新页面加载新的脚本。
+
+正常模式的入口按下表注入。开发服务器可通过 `GET /api/public/theme?template=true` 获取同样公开的 CSS 和 HTML。
 
 | 注入位置 / 占位符 | 服务端行为 |
 | --- | --- |
 | `<html ...>` | 自动注入 `data-pd-area="public\|auth\|console\|admin"` 与 `data-pd-theme="<short>"`（内置前端也会在路由切换时同步更新 `data-pd-area`） |
 | `<title>PaleDove</title>` 或 `<title>{{SITE_TITLE}}</title>` | 替换为「自定义站点标题」（留空则使用系统站点名称） |
 | `<meta name="description" content="PaleDove Cloud Panel" />` | 替换为「自定义站点描述」（非空时生效） |
-| `</head>` 之前 | 依次注入 `<style id="pd-custom-css">自定义 CSS</style>` 与 `自定义头部 HTML` |
+| `</head>` 之前 | 依次注入内置外观样式（仅内置入口）、`<style id="pd-custom-css">自定义 CSS</style>` 与自定义头部 HTML |
 | `</body>` 之前 | 注入 `自定义底部 HTML` |
 
 ### 零主题包直接定制主页 / 控制台 / 后台样式
@@ -287,7 +295,7 @@ PaleDove 将全部前端路由划分为四个独立区域：
    - `/themes/Aurora/preview.svg` → 主题根目录 `preview.svg`
    - `/themes/Aurora/dist/assets/app.js` → 主题 `dist/assets/app.js`
 2. **根路径静态资源自动按 Referer 隔离**：
-   - 使用 Vite / Rsbuild 默认 `base: '/'` 构建的 `/assets/...` 会依据请求来源页所属主题优先在对应主题的 `dist/` 查找，即使 `public`、`console`、`admin` 混搭了不同主题包也互不冲突。
+   - 使用 Vite / Rsbuild 默认 `base: '/'` 构建的 `/assets/...` 会依据请求来源页所属主题优先在对应主题的 `dist/` 查找，预览会将入口中常见的 `assets/`、`static/` 资源地址映射到主题目录。动态导入、异步加载的图片或字体应直接使用主题专属前缀。
    - 若多主题同时启用且产出同名无哈希文件（如 `/assets/app.js`），建议在构建配置中开启内容哈希，或使用 `base: '/themes/<short>/dist/'` 彻底隔离。
 3. **写请求 CSRF 防护头**：
    - 所有非 `GET`/`HEAD` 的 `/api/*` 写请求（`POST`/`PUT`/`PATCH`/`DELETE`）必须携带：
@@ -411,11 +419,14 @@ PaleDove 将全部前端路由划分为四个独立区域：
 | `/api/admin/tickets` | `GET` / `POST` / `PATCH` / `DELETE` | 工单列表、回复、状态变更与删除 |
 | `/api/admin/documents` / `/api/admin/announcements` | `GET` / `POST` / `PATCH` / `DELETE` | 帮助文档、法律条款与系统公告管理 |
 | `/api/admin/themes` | `GET` | 主题总览（含所有已安装主题、四区域绑定 `areaThemes`、自定义注入项与资源选项） |
-| `/api/admin/themes/upload` | `POST` | 上传 `.zip` 安装或升级主题包（`multipart/form-data`，字段名 `file`） |
+| `/api/admin/themes/inspect` | `POST` | ZIP 预检，字段同上传。返回 `revision`、`replaces`、`assignedAreas` 和文件统计，不安装 |
+| `/api/admin/themes/:short/preview?area=auth` | `GET` | 登录管理员预览指定区域入口 HTML，仅限同源嵌入 |
+| `/api/admin/themes/appearance` | `PUT` | 内置外观，如 `{"accent":"#2563eb","radius":8,"areas":["public","auth"]}` |
+| `/api/admin/themes/upload` | `POST` | 上传 `.zip` 安装或升级主题包（`multipart/form-data`，字段名 `file`）。建议在 URL 中附加 `?expected=<URL 编码后的 revision>`，同名主题已更换时返回 409 |
 | `/api/admin/themes/active` | `PUT` | 启用指定主题：`{ short, areasOverride?: ThemeArea[] \| null }` |
 | `/api/admin/themes/areas` | `PUT` | **按区域独立分配主题**：`{ areaThemes: { public?, auth?, console?, admin? } }` |
 | `/api/admin/themes/custom` | `PUT` | 保存全局标题、描述、`customCss`、`customHead`、`customBody` |
-| `/api/admin/themes/:short/settings` | `GET` / `PUT` / `POST` | 读取或保存某主题的 `managed` 动态配置 |
+| `/api/admin/themes/:short/settings` | `GET` / `PUT` / `POST` | 读取或保存主题配置。读取结果包含 `values` 与 `publicValues`，写入时直接提交字段对象 |
 | `/api/admin/themes/:short` | `DELETE` | 卸载未启用且未被任何区域引用的主题 |
 | `/api/admin/settings` | `GET` / `PUT` | 站点设置、邮件、OAuth、实名认证、维护模式等系统配置 |
 

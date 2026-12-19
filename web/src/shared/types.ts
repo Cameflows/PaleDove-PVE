@@ -137,6 +137,7 @@ export interface PublicConfigDTO {
   themeSettings: Record<string, unknown>;
   /** 兼容下划线风格的动态配置字段读取 */
   theme_settings: Record<string, unknown>;
+  appearanceCss?: string;
   customTitle: string;
   customDescription: string;
   /** 成交手续费比例（%）与挂牌时实例至少要剩余的天数，出售时预估到账金额用 */
@@ -1027,6 +1028,9 @@ export interface AgentVersionCheckDTO {
 export type KsmMode = 'host' | 'on' | 'off';
 
 export interface NodeResourcesDTO {
+  cpuPercent?: number | null;
+  ksmShared?: number | null;
+  uptime?: number | null;
   ksmMode: KsmMode;
   trafficSource: 'agent' | 'pve';
   trafficPaused?: number[] | null;
@@ -1056,7 +1060,7 @@ export interface HostReportDTO {
   load: [number, number, number];
   /** 系统运行时长（秒） */
   uptime: number;
-  /** 上报协议版本：2 起支持限制虚拟机的 CPU 配额与优先级；3 起为 Go 版 Agent（以下字段只有 3 起才有） */
+  /** 上报协议版本，3 起为 Go 版 Agent（以下字段只有 3 起才有） */
   version: number;
   reportedAt: DateString;
   /** Agent 发布版本，如 0.3.0 */

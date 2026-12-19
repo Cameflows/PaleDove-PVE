@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { Check, Code2, ExternalLink, FileArchive, Palette, Settings2, Trash2, Upload } from 'lucide-react';
+import { Check, Code2, ExternalLink, Eye, FileArchive, Palette, RotateCcw, Settings2, Shield, Trash2, Upload } from 'lucide-react';
 import { useEffect, useRef, useState, type DragEvent } from 'react';
 import { useSearchParams } from 'react-router';
 import {
@@ -7,6 +7,9 @@ import {
   normalizeThemeRedirectPath,
   resolveThemeText,
   THEME_AREAS,
+  THEME_CUSTOM_HTML_LIMIT,
+  THEME_MAX_ZIP_BYTES,
+  type ThemePackageInfo,
   type AdminThemesDTO,
   type ThemeArea,
   type ThemeItemDTO,
@@ -20,20 +23,37 @@ import { Alert, Badge, Card, CardBody, CardHeader, ErrorState, FormRow, PageLoad
 import { MultiSelect, Select } from '@/components/ui/select';
 import { TabBar } from '@/components/ui/tabs';
 import { useI18n } from '@/i18n';
-import { api } from '@/lib/api';
+import { api, errorText } from '@/lib/api';
+import { isBuiltinBypass } from '@/lib/theme-handoff';
+import { ThemeAppearance, ThemePreview } from './ThemePreview';
 import { cn } from '@/lib/cn';
 import { formatBytes } from '@/lib/format';
 import { toast } from '@/lib/toast';
 import { ThemeConfigDialog } from './ThemeConfigDialog';
 
-type Tab = 'list' | 'custom';
+type Tab = 'list' | 'appearance' | 'custom';
 
 export default function AdminThemes() {
   const { t, locale } = useI18n();
   const qc = useQueryClient();
   const confirm = useConfirm();
   const [params, setParams] = useSearchParams();
-  const tab: Tab = params.get('tab') === 'custom' ? 'custom' : 'list';
+  const current = params.get('tab');
+  const tab: Tab = current === 'custom' || current === 'appearance' ? current : 'list';
+  const [preview, setPreview] = useState<ThemeItemDTO | null>(null);
+  const [dirty, setDirty] = useState(false);
+  const changeTab = async (next: Tab) => {
+    if (next === tab) return;
+    if (dirty && !await confirm({ title: t('common.unsaved'), description: t('themeAdmin.discard'), danger: true })) return;
+    setDirty(false);
+    setParams(next === 'list' ? {} : { tab: next }, { replace: true });
+  };
+  useEffect(() => {
+    if (!dirty) return;
+    const guard = (e: BeforeUnloadEvent) => { e.preventDefault(); e.returnValue = true; };
+    window.addEventListener('beforeunload', guard);
+    return () => window.removeEventListener('beforeunload', guard);
+  }, [dirty]);
 
   const [uploadOpen, setUploadOpen] = useState(false);
   const [configTarget, setConfigTarget] = useState<ThemeItemDTO | null>(null);
@@ -68,7 +88,7 @@ export default function AdminThemes() {
   }
 
   const data = q.data;
-  const activeItem = data.items.find((it) => it.active) ?? data.items[0] ?? null;
+  const activeItem = data.items.find((it) => it.short === data.active) ?? data.items[0] ?? null;
 
   const openThemeConfiguration = (item: ThemeItemDTO) => {
     if (!item.configuration) return;
@@ -102,6 +122,11 @@ export default function AdminThemes() {
         description={t('themeAdmin.subtitle')}
         actions={
           <>
+            {!isBuiltinBypass() && (
+              <Button icon={<Shield />} onClick={() => window.location.assign('/__builtin/admin/themes')}>
+                {t('themeAdmin.safeMode')}
+              </Button>
+            )}
             {activeItem?.configuration && (
               <Button icon={<Settings2 />} onClick={() => openThemeConfiguration(activeItem)}>
                 {resolveThemeText(activeItem.configuration.name, locale) || t('themeAdmin.configureActive')}
@@ -116,10 +141,11 @@ export default function AdminThemes() {
 
       <TabBar<Tab>
         value={tab}
-        onChange={(v) => setParams(v === 'list' ? {} : { tab: v }, { replace: true })}
+        onChange={(v) => void changeTab(v)}
         className="mb-4"
         items={[
           { value: 'list', label: t('themeAdmin.tab.list') },
+          { value: 'appearance', label: t('themeAdmin.appearance') },
           { value: 'custom', label: t('themeAdmin.tab.custom') },
         ]}
       />
@@ -133,20 +159,23 @@ export default function AdminThemes() {
               </Alert>
             )}
 
-            {data.items.length > 1 && <AreaAssignmentCard data={data} />}
+            {data.items.length > 1 && <AreaAssignmentCard data={data} onDirty={setDirty} />}
 
-            <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 2xl:grid-cols-5">
+            <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4">
               {data.items.map((item) => (
                 <ThemeCard
                   key={item.short}
                   item={item}
                   effectiveAreas={item.assignedAreas.length ? item.assignedAreas : item.areas}
-                  hasOverride={item.active && !!data.activeAreasOverride}
+                  hasOverride={item.active && !item.builtin && THEME_AREAS.some((a) => item.areas.includes(a) !== item.assignedAreas.includes(a))}
+                  onPreview={() => item.builtin ? void changeTab('appearance') : setPreview(item)}
                   switching={switchDefault.isPending}
                   deleting={uninstall.isPending && uninstall.variables === item.short}
-                  onActivate={() => {
-                    if (item.builtin) switchDefault.mutate();
-                    else setActivateTarget(item);
+                  onActivate={async () => {
+                    if (!item.builtin) return setActivateTarget(item);
+                    if (await confirm({ title: t('themeAdmin.resetAreas'), description: t('themeAdmin.resetAreasDesc') })) {
+                      switchDefault.mutate();
+                    }
                   }}
                   onConfigure={() => openThemeConfiguration(item)}
                   onUninstall={() => void handleUninstall(item)}
@@ -154,21 +183,25 @@ export default function AdminThemes() {
               ))}
             </div>
           </div>
+        ) : tab === 'appearance' ? (
+          <ThemeAppearance data={data} onDirty={setDirty} />
         ) : (
-          <CustomHtmlCard data={data} />
+          <CustomHtmlCard data={data} onDirty={setDirty} />
         )}
       </div>
 
+      {preview && <ThemePreview item={preview} onClose={() => setPreview(null)} />}
       <UploadThemeModal open={uploadOpen} onOpenChange={setUploadOpen} />
 
       <ActivateThemeModal
         item={activateTarget}
-        currentOverride={activateTarget?.active ? data.activeAreasOverride : null}
+        assignments={data.areaThemes}
         open={!!activateTarget}
         onOpenChange={(open) => !open && setActivateTarget(null)}
       />
 
       <ThemeConfigDialog
+        key={configTarget?.short}
         theme={configTarget}
         resources={data.resources}
         open={!!configTarget}
@@ -182,6 +215,7 @@ function ThemeCard({
   item,
   effectiveAreas,
   hasOverride,
+  onPreview,
   switching,
   deleting,
   onActivate,
@@ -191,6 +225,7 @@ function ThemeCard({
   item: ThemeItemDTO;
   effectiveAreas: ThemeArea[];
   hasOverride: boolean;
+  onPreview: () => void;
   switching: boolean;
   deleting: boolean;
   onActivate: () => void;
@@ -208,7 +243,19 @@ function ThemeCard({
   return (
     <Card className={cn('pd-theme-card flex flex-col overflow-hidden rounded-lg transition-colors', item.active && 'border-fg/30')}>
       <div className="relative h-32 w-full shrink-0 overflow-hidden border-b border-line bg-surface-2">
-        {item.previewUrl && !imgFailed ? (
+        {item.builtin ? (
+          <div className="mx-auto mt-7 flex h-28 w-4/5 overflow-hidden rounded-t-lg border border-line bg-surface shadow-sm" aria-hidden>
+            <div className="w-1/4 space-y-3 border-r border-line bg-surface-2 px-2 py-4">
+              <div className="h-1.5 w-2/3 rounded bg-primary" />
+              {[1, 2, 3].map((i) => <div key={i} className="h-1 rounded bg-line-strong" />)}
+            </div>
+            <div className="flex-1 space-y-3 p-3">
+              <div className="flex justify-between"><div className="h-2 w-1/3 rounded bg-fg" /><div className="h-3 w-8 rounded bg-primary" /></div>
+              <div className="flex gap-2">{[1, 2, 3].map((i) => <div key={i} className="h-7 flex-1 rounded border border-line bg-surface-2" />)}</div>
+              <div className="h-1 w-3/4 rounded bg-line-strong" />
+            </div>
+          </div>
+        ) : item.previewUrl && !imgFailed ? (
           <img
             src={item.previewUrl}
             alt={title}
@@ -281,6 +328,9 @@ function ThemeCard({
 
         <div className="mt-auto flex flex-wrap items-center justify-between gap-1.5 pt-3">
           <div className="flex flex-wrap items-center gap-1.5">
+            <Button size="sm" icon={item.builtin ? <Palette /> : <Eye />} onClick={onPreview}>
+              {item.builtin ? t('themeAdmin.appearance') : t('themeAdmin.preview')}
+            </Button>
             {item.active ? (
               <>
                 <Button size="sm" variant="soft" disabled icon={<Check />}>
@@ -294,7 +344,7 @@ function ThemeCard({
               </>
             ) : (
               <Button size="sm" variant="primary" loading={switching && item.builtin} onClick={onActivate}>
-                {t('themeAdmin.activateBtn')}
+                {item.builtin ? t('themeAdmin.resetAreas') : t('themeAdmin.activateBtn')}
               </Button>
             )}
 
@@ -335,9 +385,17 @@ function ThemeCard({
 }
 
 function UploadThemeModal({ open, onOpenChange }: { open: boolean; onOpenChange: (open: boolean) => void }) {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
   const qc = useQueryClient();
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const inspect = useMutation({
+    mutationFn: (selected: File) => {
+      const form = new FormData();
+      form.append('file', selected);
+      return api.post<ThemePackageInfo>('/admin/themes/inspect', form);
+    },
+  });
+  const info = inspect.data;
   const [file, setFile] = useState<File | null>(null);
   const [dragging, setDragging] = useState(false);
 
@@ -345,6 +403,7 @@ function UploadThemeModal({ open, onOpenChange }: { open: boolean; onOpenChange:
     if (!open) {
       setFile(null);
       setDragging(false);
+      inspect.reset();
     }
   }, [open]);
 
@@ -352,9 +411,11 @@ function UploadThemeModal({ open, onOpenChange }: { open: boolean; onOpenChange:
     mutationFn: async (selected: File) => {
       const form = new FormData();
       form.append('file', selected);
-      return api.post<ThemeItemDTO>('/admin/themes/upload', form);
+      const query = info?.revision ? '?expected=' + encodeURIComponent(info.revision) : '';
+      return api.post<ThemeItemDTO>('/admin/themes/upload' + query, form);
     },
     onSuccess: (installed) => {
+      qc.removeQueries({ queryKey: ['admin-theme-settings', installed.short] });
       void qc.invalidateQueries({ queryKey: ['admin-themes'] });
       void qc.invalidateQueries({ queryKey: ['public-config'] });
       toast.success(t('themeAdmin.uploaded', { short: installed.short }));
@@ -364,12 +425,20 @@ function UploadThemeModal({ open, onOpenChange }: { open: boolean; onOpenChange:
   });
 
   const pickFile = (candidate: File | null | undefined) => {
-    if (!candidate) return;
+    if (!candidate || upload.isPending) return;
+    setFile(null);
+    inspect.reset();
+    if (inputRef.current) inputRef.current.value = '';
+    if (!candidate.size || candidate.size > THEME_MAX_ZIP_BYTES) {
+      toast.error(t('themeAdmin.zipLimitHint'));
+      return;
+    }
     if (!candidate.name.toLowerCase().endsWith('.zip')) {
       toast.error(t('themeAdmin.mustBeZip'));
       return;
     }
     setFile(candidate);
+    inspect.mutate(candidate);
   };
 
   const onDrop = (e: DragEvent<HTMLDivElement>) => {
@@ -381,20 +450,20 @@ function UploadThemeModal({ open, onOpenChange }: { open: boolean; onOpenChange:
   return (
     <Modal
       open={open}
-      onOpenChange={onOpenChange}
+      onOpenChange={(open) => !upload.isPending && onOpenChange(open)}
       title={t('themeAdmin.uploadTitle')}
       description={t('themeAdmin.uploadDesc')}
       footer={
         <>
-          <Button onClick={() => onOpenChange(false)}>{t('common.cancel')}</Button>
+          <Button disabled={upload.isPending} onClick={() => onOpenChange(false)}>{t('common.cancel')}</Button>
           <Button
             variant="primary"
             icon={<Upload />}
-            disabled={!file}
+            disabled={!file || !info}
             loading={upload.isPending}
             onClick={() => file && upload.mutate(file)}
           >
-            {t('themeAdmin.confirmUpload')}
+            {info && info.replaces !== null ? t('themeAdmin.replace') : t('themeAdmin.install')}
           </Button>
         </>
       }
@@ -436,6 +505,21 @@ function UploadThemeModal({ open, onOpenChange }: { open: boolean; onOpenChange:
           )}
         </div>
 
+        {inspect.isPending && <p role="status" className="text-sm text-fg-3">{t('themeAdmin.checking')}</p>}
+        {inspect.error && <Alert tone="danger">{errorText(inspect.error)}</Alert>}
+        {info && (
+          <div className="space-y-2 rounded-lg border border-line p-3 text-xs text-fg-2">
+            <p className="break-words font-medium">{resolveThemeText(info.name, locale) || info.short} · {info.version || '—'}</p>
+            <p>{info.short} · {t('themeAdmin.packageSize', { n: info.files, size: formatBytes(info.bytes) })}</p>
+            <p>{info.areas.map((a) => t(`themeAdmin.area.${a}`)).join(' / ')}</p>
+            {info.replaces !== null && (
+              <Alert tone="warning" title={t('themeAdmin.overwrite', { version: info.replaces || '—' })}>
+                {info.assignedAreas.length > 0 && t('themeAdmin.affected', { areas: info.assignedAreas.map((a) => t(`themeAdmin.area.${a}`)).join(' / ') })}
+              </Alert>
+            )}
+          </div>
+        )}
+        <Alert tone="warning">{t('themeAdmin.trust')}</Alert>
         <div className="rounded-lg border border-line bg-surface-2 px-3.5 py-2.5 text-xs leading-relaxed text-fg-3">
           {t('themeAdmin.manifestHint')}
         </div>
@@ -446,12 +530,12 @@ function UploadThemeModal({ open, onOpenChange }: { open: boolean; onOpenChange:
 
 function ActivateThemeModal({
   item,
-  currentOverride,
+  assignments,
   open,
   onOpenChange,
 }: {
   item: ThemeItemDTO | null;
-  currentOverride: ThemeArea[] | null;
+  assignments: Record<ThemeArea, string>;
   open: boolean;
   onOpenChange: (open: boolean) => void;
 }) {
@@ -462,22 +546,26 @@ function ActivateThemeModal({
 
   useEffect(() => {
     if (!item || !open) return;
-    if (currentOverride?.length) {
-      setMode('custom');
-      setAreas(currentOverride);
-    } else {
-      setMode('manifest');
-      setAreas(item.areas);
+    setMode(item.assignedAreas.length ? 'custom' : 'manifest');
+    setAreas(item.assignedAreas.length ? item.assignedAreas : item.areas);
+  }, [item, open]);
+
+  const effectiveAreas = mode === 'custom' ? areas : (item?.areas ?? []);
+  const patch: Partial<Record<ThemeArea, string>> = {};
+  if (item) {
+    for (const area of THEME_AREAS) {
+      if (effectiveAreas.includes(area)) {
+        if (assignments[area] !== item.short) patch[area] = item.short;
+      } else if (assignments[area] === item.short) {
+        patch[area] = DEFAULT_THEME_SHORT;
+      }
     }
-  }, [item, currentOverride, open]);
+  }
 
   const activate = useMutation({
     mutationFn: () => {
       if (!item) throw new Error('missing theme');
-      return api.put('/admin/themes/active', {
-        short: item.short,
-        areasOverride: mode === 'custom' ? areas : null,
-      });
+      return api.put('/admin/themes/areas', { areaThemes: patch });
     },
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: ['admin-themes'] });
@@ -488,7 +576,6 @@ function ActivateThemeModal({
     onError: (err) => toast.fromError(err),
   });
 
-  const effectiveAreas = mode === 'custom' ? areas : (item?.areas ?? []);
   const displayName = item ? (resolveThemeText(item.name, locale) || item.short) : '';
 
   return (
@@ -502,7 +589,7 @@ function ActivateThemeModal({
           <Button onClick={() => onOpenChange(false)}>{t('common.cancel')}</Button>
           <Button
             variant="primary"
-            disabled={mode === 'custom' && areas.length === 0}
+            disabled={!Object.keys(patch).length || (!item?.active && !effectiveAreas.length)}
             loading={activate.isPending}
             onClick={() => activate.mutate()}
           >
@@ -534,7 +621,7 @@ function ActivateThemeModal({
         </FormField>
 
         {mode === 'custom' && (
-          <FormField label={t('themeAdmin.customAreasLabel')} description={t('themeAdmin.customAreasHint')}>
+          <FormField label={t('themeAdmin.customAreasLabel')} description={item?.active ? t('themeAdmin.unassignHint') : t('themeAdmin.customAreasHint')}>
             <MultiSelect<ThemeArea>
               value={areas}
               onChange={setAreas}
@@ -547,6 +634,7 @@ function ActivateThemeModal({
           </FormField>
         )}
 
+        <AssignmentChanges before={assignments} patch={patch} />
         {effectiveAreas.includes('admin') && (
           <Alert tone="warning" title={t('themeAdmin.adminAreaNoticeTitle')}>
             {t('themeAdmin.adminAreaNoticeDesc')}
@@ -557,7 +645,16 @@ function ActivateThemeModal({
   );
 }
 
-function AreaAssignmentCard({ data }: { data: AdminThemesDTO }) {
+function AssignmentChanges({ before, patch }: { before: Record<ThemeArea, string>; patch: Partial<Record<ThemeArea, string>> }) {
+  const { t } = useI18n();
+  return THEME_AREAS.map((area) => patch[area] && patch[area] !== before[area] ? (
+    <div key={area} className="flex flex-wrap items-center gap-2 text-xs text-fg-3">
+      {t(`themeAdmin.area.${area}`)} <Tag>{before[area]}</Tag> → <Tag tone="primary">{patch[area]}</Tag>
+    </div>
+  ) : null);
+}
+
+function AreaAssignmentCard({ data, onDirty }: { data: AdminThemesDTO; onDirty: (dirty: boolean) => void }) {
   const { t, locale } = useI18n();
   const qc = useQueryClient();
   const [draft, setDraft] = useState<Record<ThemeArea, string>>(data.areaThemes);
@@ -566,10 +663,12 @@ function AreaAssignmentCard({ data }: { data: AdminThemesDTO }) {
     setDraft(data.areaThemes);
   }, [data.areaThemes]);
 
-  const dirty = THEME_AREAS.some((area) => draft[area] !== data.areaThemes[area]);
+  const patch = Object.fromEntries(THEME_AREAS.filter((a) => draft[a] !== data.areaThemes[a]).map((a) => [a, draft[a]]));
+  const dirty = Object.keys(patch).length > 0;
+  useEffect(() => onDirty(dirty), [dirty, onDirty]);
 
   const save = useMutation({
-    mutationFn: () => api.put('/admin/themes/areas', { areaThemes: draft }),
+    mutationFn: () => api.put('/admin/themes/areas', { areaThemes: patch }),
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: ['admin-themes'] });
       void qc.invalidateQueries({ queryKey: ['public-config'] });
@@ -590,9 +689,12 @@ function AreaAssignmentCard({ data }: { data: AdminThemesDTO }) {
         title={t('themeAdmin.areaAssignTitle')}
         description={t('themeAdmin.areaAssignDesc')}
         actions={
-          <Button size="sm" variant="primary" disabled={!dirty} loading={save.isPending} onClick={() => save.mutate()}>
-            {t('common.save')}
-          </Button>
+          <>
+            {dirty && <Button size="sm" onClick={() => setDraft(data.areaThemes)}>{t('common.cancel')}</Button>}
+            <Button size="sm" variant="primary" disabled={!dirty} loading={save.isPending} onClick={() => save.mutate()}>
+              {t('common.save')}
+            </Button>
+          </>
         }
       />
       <CardBody className="space-y-3">
@@ -608,6 +710,7 @@ function AreaAssignmentCard({ data }: { data: AdminThemesDTO }) {
             </FormField>
           ))}
         </div>
+        <AssignmentChanges before={data.areaThemes} patch={patch} />
         {draft.admin !== DEFAULT_THEME_SHORT && dirty && (
           <Alert tone="warning" title={t('themeAdmin.adminAreaNoticeTitle')}>
             {t('themeAdmin.adminAreaNoticeDesc')}
@@ -618,7 +721,7 @@ function AreaAssignmentCard({ data }: { data: AdminThemesDTO }) {
   );
 }
 
-function CustomHtmlCard({ data }: { data: AdminThemesDTO }) {
+function CustomHtmlCard({ data, onDirty }: { data: AdminThemesDTO; onDirty: (dirty: boolean) => void }) {
   const { t } = useI18n();
   const qc = useQueryClient();
   const [customTitle, setCustomTitle] = useState(data.customTitle);
@@ -627,13 +730,18 @@ function CustomHtmlCard({ data }: { data: AdminThemesDTO }) {
   const [customHead, setCustomHead] = useState(data.customHead);
   const [customBody, setCustomBody] = useState(data.customBody);
 
-  useEffect(() => {
+  const dirty = customTitle !== data.customTitle || customDescription !== data.customDescription
+    || customCss !== data.customCss || customHead !== data.customHead || customBody !== data.customBody;
+  useEffect(() => onDirty(dirty), [dirty, onDirty]);
+  const invalid = [customCss, customHead, customBody].some((code) => new Blob([code]).size > THEME_CUSTOM_HTML_LIMIT);
+  const reset = () => {
     setCustomTitle(data.customTitle);
     setCustomDescription(data.customDescription);
     setCustomCss(data.customCss);
     setCustomHead(data.customHead);
     setCustomBody(data.customBody);
-  }, [data.customTitle, data.customDescription, data.customCss, data.customHead, data.customBody]);
+  };
+  useEffect(reset, [data.customTitle, data.customDescription, data.customCss, data.customHead, data.customBody]);
 
   const save = useMutation({
     mutationFn: () =>
@@ -668,6 +776,7 @@ function CustomHtmlCard({ data }: { data: AdminThemesDTO }) {
         <FormRow label={t('themeAdmin.customTitle')} hint={t('themeAdmin.customTitleHint')}>
           <Input
             className="max-w-md"
+            maxLength={120}
             value={customTitle}
             onChange={(e) => setCustomTitle(e.target.value)}
             placeholder="PaleDove"
@@ -677,6 +786,7 @@ function CustomHtmlCard({ data }: { data: AdminThemesDTO }) {
         <FormRow label={t('themeAdmin.customDescription')} hint={t('themeAdmin.customDescriptionHint')}>
           <Input
             className="max-w-xl"
+            maxLength={500}
             value={customDescription}
             onChange={(e) => setCustomDescription(e.target.value)}
             placeholder="PaleDove Cloud Panel"
@@ -713,8 +823,13 @@ function CustomHtmlCard({ data }: { data: AdminThemesDTO }) {
           />
         </FormRow>
 
-        <div className="mt-4 flex justify-end gap-2 border-t border-line pt-4">
-          <Button variant="primary" loading={save.isPending} onClick={() => save.mutate()}>
+        {invalid && <Alert tone="danger">{t('themeAdmin.codeLimit')}</Alert>}
+        <div className="mt-4 flex flex-wrap items-center justify-end gap-2 border-t border-line pt-4">
+          <Button className="mr-auto" variant="ghost" icon={<RotateCcw />} onClick={() => {
+            setCustomTitle(''); setCustomDescription(''); setCustomCss(''); setCustomHead(''); setCustomBody('');
+          }}>{t('themeAdmin.clear')}</Button>
+          <Button disabled={!dirty} onClick={reset}>{t('common.cancel')}</Button>
+          <Button disabled={!dirty || invalid} variant="primary" loading={save.isPending} onClick={() => save.mutate()}>
             {t('common.save')}
           </Button>
         </div>

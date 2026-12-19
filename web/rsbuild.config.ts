@@ -3,23 +3,35 @@ import { pluginReact } from '@rsbuild/plugin-react';
 import {
   DEFAULT_THEME_SHORT,
   THEME_BUILTIN_COOKIE,
-  themeCoversPath,
+  classifyThemeArea,
+  resolveThemeForPath,
   type PublicThemeDTO,
 } from './src/shared/index';
 
 const apiTarget = process.env.API_URL ?? 'http://127.0.0.1:3000';
 
-let cachedTheme: { data: PublicThemeDTO | null; at: number } | null = null;
-async function fetchActiveTheme(): Promise<PublicThemeDTO | null> {
-  if (cachedTheme && Date.now() - cachedTheme.at < 300) return cachedTheme.data;
+type DevTheme = PublicThemeDTO & {
+  template?: { customHead: string; customBody: string; customCss: string; appearanceCss: string };
+};
+
+async function fetchActiveTheme(): Promise<DevTheme | null> {
   try {
-    const res = await fetch(`${apiTarget}/api/public/theme`, { signal: AbortSignal.timeout(1500) });
-    const data = res.ok ? ((await res.json()) as PublicThemeDTO) : null;
-    cachedTheme = { data, at: Date.now() };
-    return data;
+    const res = await fetch(`${apiTarget}/api/public/theme?template=true`, { signal: AbortSignal.timeout(2500) });
+    return res.ok ? await res.json() as DevTheme : null;
   } catch {
     return null;
   }
+}
+
+function renderDevTemplate(html: string, pathname: string, { template }: DevTheme) {
+  if (!template) return html;
+  const { customCss, customHead, customBody, appearanceCss } = template;
+  const css = customCss.trim().replace(/<\/style/gi, '<\\/style');
+  const head = (appearanceCss ? `<style id="pd-appearance">${appearanceCss}</style>` : '')
+    + (css ? `<style id="pd-custom-css">${css}</style>` : '') + customHead;
+  return html.replace(/<html\b/i, `<html data-pd-area="${classifyThemeArea(pathname)}" data-pd-theme="default"`)
+    .replace(/<\/body>/i, () => customBody + '</body>')
+    .replace(/<\/head>/i, () => head + '</head>');
 }
 
 export default defineConfig({
@@ -76,7 +88,10 @@ export default defineConfig({
         }
 
         if (pathname === '/__builtin' || pathname.startsWith('/__builtin/')) {
-          const rawRest = pathname.replace(/^\/__builtin\/?/, '');
+          let rawRest = pathname.replace(/^\/__builtin\/?/, '');
+          try {
+            if (/[\\\u0000-\u0020\u007f]/.test(decodeURIComponent(rawRest))) rawRest = '';
+          } catch { rawRest = ''; }
           const target = `/${rawRest || 'admin/themes'}`.replace(/\/{2,}/g, '/');
           res.setHeader('Set-Cookie', `${THEME_BUILTIN_COOKIE}=1; Path=/; SameSite=Lax; Max-Age=3600`);
           res.statusCode = 302;
@@ -99,20 +114,23 @@ export default defineConfig({
         }
         if (builtinBypass) return next();
 
+        const asset = /\.[a-z0-9]+$/i.test(pathname) && pathname.toLowerCase() !== '/index.html';
+        if (asset && !req.headers.referer) return next();
         const themeInfo = await fetchActiveTheme();
-        if (!themeInfo || themeInfo.theme === DEFAULT_THEME_SHORT) return next();
+        if (!themeInfo) return next();
+        const covered = (path: string) => resolveThemeForPath(path, themeInfo.areaRules, themeInfo) !== DEFAULT_THEME_SHORT;
 
         const forwardHeaders: Record<string, string> = {};
         if (req.headers.cookie) forwardHeaders.cookie = req.headers.cookie;
         if (typeof req.headers['accept-language'] === 'string') forwardHeaders['accept-language'] = req.headers['accept-language'];
         if (typeof req.headers.referer === 'string') forwardHeaders.referer = req.headers.referer;
 
-        if (/\.[a-z0-9]+$/i.test(pathname) && pathname.toLowerCase() !== '/index.html') {
+        if (asset) {
           let fromThemedPage = false;
           if (typeof req.headers.referer === 'string') {
             try {
               const refPath = new URL(req.headers.referer).pathname;
-              fromThemedPage = themeCoversPath(refPath, themeInfo.areas, themeInfo.routes, themeInfo.excludeRoutes);
+              fromThemedPage = covered(refPath);
             } catch {
               fromThemedPage = false;
             }
@@ -123,6 +141,8 @@ export default defineConfig({
             if (!upstream.ok) return next();
             const ct = upstream.headers.get('content-type');
             if (ct) res.setHeader('Content-Type', ct);
+            res.setHeader('Vary', 'Referer, Cookie');
+            res.setHeader('Cache-Control', 'no-cache');
             res.statusCode = upstream.status;
             res.end(Buffer.from(await upstream.arrayBuffer()));
             return;
@@ -131,8 +151,18 @@ export default defineConfig({
           }
         }
 
-        if (!themeCoversPath(pathname, themeInfo.areas, themeInfo.routes, themeInfo.excludeRoutes)) {
-          return next();
+        if (!covered(pathname)) {
+          const tpl = themeInfo.template;
+          if (!tpl || !Object.values(tpl).some(Boolean)) return next();
+          try {
+            const html = await ctx.server.environments.web.getTransformedHtml('index');
+            res.setHeader('Content-Type', 'text/html; charset=utf-8');
+            res.setHeader('Cache-Control', 'private, no-store');
+            res.end(req.method === 'HEAD' ? undefined : renderDevTemplate(html, pathname, themeInfo));
+            return;
+          } catch {
+            return next();
+          }
         }
 
         try {

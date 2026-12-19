@@ -46,6 +46,7 @@ import { PublicLayout } from './components/landing/PublicShell';
 import LoginPage from './pages/auth/Login';
 import {
   clearThemeHandoffKey,
+  isBuiltinBypass,
   handoffToThemeIfNeeded,
   readThemeHandoffKey,
   resolveTargetTheme,
@@ -225,18 +226,32 @@ export default function App() {
     icon.href = site?.icon || '/logo.png';
     icon.removeAttribute('type');
   }, [site?.icon]);
+  useLayoutEffect(() => {
+    if (!site) return;
+    let style = document.getElementById('pd-appearance');
+    if (isBuiltinBypass() || !site.appearanceCss) {
+      style?.remove();
+      return;
+    }
+    if (!style) {
+      style = document.createElement('style');
+      style.id = 'pd-appearance';
+      document.head.insertBefore(style, document.getElementById('pd-custom-css'));
+    }
+    style.textContent = site.appearanceCss;
+  }, [site?.appearanceCss]);
   useEffect(() => {
-    const title = site?.customTitle || site?.siteName;
+    const title = (!isBuiltinBypass() && site?.customTitle) || site?.siteName;
     if (title && ['/', '/login', '/verify-email'].includes(location.pathname)) document.title = title;
   }, [site?.customTitle, site?.siteName, location.pathname]);
   useEffect(() => {
-    if (!site?.customDescription) return;
+    if (!site?.customDescription || isBuiltinBypass()) return;
     let meta = document.querySelector<HTMLMetaElement>('meta[name="description"]');
     if (!meta) { meta = document.createElement('meta'); meta.name = 'description'; document.head.append(meta); }
     meta.content = site.customDescription;
   }, [site?.customDescription]);
   // 同步 HTML 区域与主题属性，供全局自定义 CSS 使用 :root[data-pd-area="public|auth|console|admin"] 定向定制样式
-  useEffect(() => {
+  useLayoutEffect(() => {
     const root = document.documentElement;
     root.dataset.pdArea = classifyThemeArea(location.pathname);
     root.dataset.pdTheme = DEFAULT_THEME_SHORT;
