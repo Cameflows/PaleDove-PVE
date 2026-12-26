@@ -408,6 +408,7 @@
   "limits.protectionNetwork": "Set network bandwidth first. The temporary cap must be below the smaller nonzero rate.",
   "protection.reportTooLarge": "Protection state report exceeds size or item limits; send in smaller batches.",
   "protection.invalidGeneration": "Invalid protection execution generation.",
+  "protection.busy": "A protection handover or command is awaiting confirmation. Try again after it finishes.",
   "protection.invalidMode": "Invalid protection execution mode; expected agent or panel.",
   "protection.agentRequired": "An online, HMAC-signed host Agent supporting resource-protection-v1 is required to switch to host Agent mode.",
   "protection.agentOfflineRelease": "The host Agent is offline and may still be enforcing limits locally. Wait for it to reconnect for a graceful handover, or confirm the Agent is stopped/uninstalled before forcing panel mode.",

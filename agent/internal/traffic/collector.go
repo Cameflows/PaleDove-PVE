@@ -147,6 +147,16 @@ func New() *Collector {
 }
 
 func (c *Collector) Collect(ctx context.Context, client *pve.Client, targets *Targets) ([]Sample, error) {
+	return c.collect(ctx, client, targets, false)
+}
+
+// CollectProtection 允许离线启动时创建缺失的计数器。缓存的防护目标
+// 可能早于最新计费心跳，不能据此删除计费对象或替换现有排除集合。
+func (c *Collector) CollectProtection(ctx context.Context, client *pve.Client, targets *Targets) ([]Sample, error) {
+	return c.collect(ctx, client, targets, true)
+}
+
+func (c *Collector) collect(ctx context.Context, client *pve.Client, targets *Targets, protection bool) ([]Sample, error) {
 	if targets == nil {
 		return nil, nil
 	}
@@ -204,5 +214,5 @@ func (c *Collector) Collect(ctx context.Context, client *pve.Client, targets *Ta
 			devices = append(devices, device{g.Name, nic, host, "p" + hex.EncodeToString(hash[:12])})
 		}
 	}
-	return c.collectDevices(ctx, devices, excluded)
+	return c.syncDevices(ctx, devices, excluded, protection)
 }

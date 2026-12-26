@@ -14,17 +14,19 @@ import (
 	"github.com/paledove/agent/internal/traffic"
 )
 
-// PVECollector 通过本机 pvesh 批量接口（与可选的宿主机公网过滤计数器）采集实例 CPU 与公网流量指标。
+// PVECollector 通过本机 pvesh 批量接口（与可选的宿主机公网过滤计数器）采集实例 CPU、硬盘与公网流量指标。
 // 每个周期最多执行一次 qemu 列表、一次 lxc 列表、一次必要的 netstat 查询；
 // 绝不按实例逐个启动 pvesh，绝不把 VPC 专用网卡 net2 或整机总流量混入公网防护判断。
 type PVECollector struct {
 	pve        *pve.Client
+	localNode  string
 	accounting *traffic.Collector
 }
 
 func NewPVECollector(pveClient *pve.Client, accounting *traffic.Collector) *PVECollector {
 	return &PVECollector{
 		pve:        pveClient,
+		localNode:  pveClient.LocalNode(),
 		accounting: accounting,
 	}
 }
@@ -35,14 +37,15 @@ func (c *PVECollector) Collect(ctx context.Context, rules *NodeRules) (map[Guest
 		return out, nil
 	}
 
-	var needQemu, needLxc, needPveNetLxc, needPveNetQemu, needAgentNet bool
+	var needCPU, needQemu, needLxc, needPveNetLxc, needPveNetQemu, needAgentNet bool
 	byKey := map[GuestKey]*InstanceRule{}
 	byName := map[string]*InstanceRule{}
 	for i := range rules.Instances {
 		inst := &rules.Instances[i]
 		cpuOn := inst.CPU != nil && inst.CPU.Enabled
+		diskOn := rules.DiskManaged && diskEnabled(inst)
 		netOn := inst.Network != nil && inst.Network.Enabled && EffectiveBaseBandwidthMbps(inst.BandwidthIn, inst.BandwidthOut) > 0
-		if !cpuOn && !netOn {
+		if !cpuOn && !netOn && !diskOn {
 			continue
 		}
 		if inst.VMID < 100 || (inst.Type != "qemu" && inst.Type != "lxc") {
@@ -51,6 +54,11 @@ func (c *PVECollector) Collect(ctx context.Context, rules *NodeRules) (map[Guest
 		key := GuestKey{Type: inst.Type, VMID: inst.VMID}
 		byKey[key] = inst
 		byName[inst.Name] = inst
+		needCPU = needCPU || cpuOn
+		needQemu = needQemu || diskOn
+		if !netOn {
+			continue
+		}
 		if inst.Type == "qemu" {
 			needQemu = true
 			if netOn && rules.TrafficSource == "pve" {
@@ -67,7 +75,7 @@ func (c *PVECollector) Collect(ctx context.Context, rules *NodeRules) (map[Guest
 		}
 	}
 
-	if !needQemu && !needLxc {
+	if !needCPU && !needQemu && !needLxc {
 		return out, nil
 	}
 
@@ -75,8 +83,8 @@ func (c *PVECollector) Collect(ctx context.Context, rules *NodeRules) (map[Guest
 	if pveNode == "" && c.pve != nil {
 		pveNode = c.pve.LocalNode()
 	}
-	if !pve.ValidNodeName(pveNode) {
-		return nil, fmt.Errorf("无效的 PVE 节点名 %q", pveNode)
+	if !pve.ValidNodeName(pveNode) || pveNode != c.localNode {
+		return nil, fmt.Errorf("防护规则节点 %q 与本机 %q 不匹配", pveNode, c.localNode)
 	}
 
 	var qemuMissingNICs bool
@@ -87,7 +95,7 @@ func (c *PVECollector) Collect(ctx context.Context, rules *NodeRules) (map[Guest
 		apiPath := fmt.Sprintf("/nodes/%s/qemu", pveNode)
 		raw, stderr, err := c.pve.RunJSON(ctx, "pvesh", "get", apiPath, "--full", "1", "--output-format", "json")
 		if err != nil {
-			// 若 --full 1 失败，回退普通 /qemu（仅用于 CPU，不会使用整机总流量）
+			// 若 --full 1 失败，回退普通 /qemu 获取运行状态，再从 netstat 取网卡数据。
 			logx.Once("pvesh-qemu-full:"+pveNode, "pvesh %s --full 1 失败，尝试普通查询：%v (%s)", apiPath, err, stderr)
 			raw, stderr, err = c.pve.RunJSON(ctx, "pvesh", "get", apiPath, "--output-format", "json")
 		}
@@ -135,7 +143,7 @@ func (c *PVECollector) Collect(ctx context.Context, rules *NodeRules) (map[Guest
 		if c.accounting == nil || rules.TrafficTargets == nil {
 			logx.Once("agent-traffic-missing", "Agent 公网过滤目标不可用，暂停网络超限判定")
 		} else {
-			samples, err := c.accounting.Collect(ctx, c.pve, rules.TrafficTargets)
+			samples, err := c.accounting.CollectProtection(ctx, c.pve, rules.TrafficTargets)
 			if err != nil {
 				logx.Once("agent-traffic-collect:"+err.Error(), "采集宿主机公网过滤流量失败，暂停网络超限判定：%v", err)
 			} else {
@@ -144,7 +152,54 @@ func (c *PVECollector) Collect(ctx context.Context, rules *NodeRules) (map[Guest
 		}
 	}
 
+	// 新进程中的 vmstatus 没有上次 CPU 时间差。使用常驻 pvestatd
+	// 发布到集群的样本，禁止将一次性 pvesh 的初始零值当成真实负载。
+	if needCPU {
+		raw, stderr, err := c.pve.RunJSON(ctx, "pvesh", "get", "/cluster/resources", "--type", "vm", "--output-format", "json")
+		if err == nil {
+			err = applyClusterCPU(raw, pveNode, byKey, out)
+		}
+		if err != nil && collectErr == nil {
+			collectErr = fmt.Errorf("采集 PVE 集群 CPU 指标失败：%w (%s)", err, stderr)
+		}
+	}
 	return out, collectErr
+}
+
+func applyClusterCPU(raw []byte, node string, byKey map[GuestKey]*InstanceRule, out map[GuestKey]GuestSample) error {
+	var rows []map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &rows); err != nil {
+		return err
+	}
+	for _, row := range rows {
+		vmid, ok := parseUint64Strict(row["vmid"])
+		if !ok || vmid < 100 || vmid > math.MaxInt32 || parseStringStrict(row["node"]) != node || parseStringStrict(row["status"]) != "running" {
+			continue
+		}
+		key := GuestKey{Type: parseStringStrict(row["type"]), VMID: int(vmid)}
+		inst := byKey[key]
+		if inst == nil || inst.CPU == nil || !inst.CPU.Enabled {
+			continue
+		}
+		ratio, cpuOK := parseFloat64Strict(row["cpu"])
+		cpus, coresOK := parseFloat64Strict(row["maxcpu"])
+		uptime, uptimeOK := parseUint64Strict(row["uptime"])
+		if !cpuOK || ratio < 0 || !coresOK || cpus <= 0 || !uptimeOK || uptime == 0 || uptime > math.MaxInt64 {
+			continue
+		}
+		sample, exists := out[key]
+		if !exists {
+			sample = GuestSample{VMID: key.VMID, Type: key.Type, Running: true, Uptime: int64(uptime)}
+		}
+		// 节点列表能更快发现刚刚关机或重启的实例。
+		if !sample.Running || (sample.Uptime > 0 && int64(uptime) > sample.Uptime+5) {
+			continue
+		}
+		sample.CPURatio, sample.CPUs, sample.CPUValid = ratio, cpus, true
+		sample.CPUUptime = int64(uptime)
+		out[key] = sample
+	}
+	return nil
 }
 
 // allowedPublicNICs 严格白名单过滤：只允许 net0 与 net1，完全排除 net2（VPC）及其他未知网卡。
@@ -188,17 +243,6 @@ func parseGuestList(
 		status := strings.ToLower(strings.TrimSpace(parseStringStrict(row["status"])))
 		running := status == "running"
 
-		cpuRatio, cpuOK := parseFloat64Strict(row["cpu"])
-		if cpuOK && cpuRatio < 0 {
-			cpuOK = false
-		}
-		cpus, cpusOK := parseFloat64Strict(row["cpus"])
-		if !cpusOK || cpus <= 0 {
-			cpus, cpusOK = parseFloat64Strict(row["maxcpu"])
-		}
-		if !cpusOK || cpus <= 0 {
-			cpus = float64(inst.Cores)
-		}
 		uptimeU64, _ := parseUint64Strict(row["uptime"])
 		var uptime int64
 		if uptimeU64 <= math.MaxInt64 {
@@ -206,17 +250,20 @@ func parseGuestList(
 		}
 
 		sample := GuestSample{
-			VMID:     vmid,
-			Type:     guestType,
-			Running:  running,
-			CPURatio: cpuRatio,
-			CPUValid: running && cpuOK,
-			CPUs:     cpus,
-			Uptime:   uptime,
+			VMID:    vmid,
+			Type:    guestType,
+			Running: running,
+			Uptime:  uptime,
 		}
 
+		if running && diskEnabled(inst) {
+			rd, readOK := parseUint64Strict(row["diskread"])
+			wr, writeOK := parseUint64Strict(row["diskwrite"])
+			sample.DiskBytes = [2]uint64{rd, wr}
+			sample.DiskValid = uptime > 0 && readOK && writeOK
+		}
 		if guestType == "qemu" && extractQemuNICs && running && inst.Network != nil && inst.Network.Enabled {
-			if rx, tx, nicKey, ok := parseQemuNICs(row["nics"], vmid, allowedPublicNICs(inst)); ok {
+			if rx, tx, nicKey, ok := parseQemuNICs(row["nics"], vmid, allowedPublicNICs(inst), &sample.perNIC); ok {
 				sample.NetRx = rx
 				sample.NetTx = tx
 				sample.NetValid = true
@@ -234,7 +281,7 @@ func parseGuestList(
 
 // parseQemuNICs 解析 /nodes/{node}/qemu?full=1 的 nics 对象，仅统计 tap{vmid}i0 与 tap{vmid}i1，
 // 严格排除 tap{vmid}i2（VPC）与未知网卡。
-func parseQemuNICs(raw json.RawMessage, vmid int, allowed map[string]bool) (uint64, uint64, string, bool) {
+func parseQemuNICs(raw json.RawMessage, vmid int, allowed map[string]bool, perNIC *nicCounters) (uint64, uint64, string, bool) {
 	if len(raw) == 0 || string(raw) == "null" {
 		return 0, 0, "", false
 	}
@@ -266,25 +313,16 @@ func parseQemuNICs(raw json.RawMessage, vmid int, allowed map[string]bool) (uint
 		if !rxOK || !txOK {
 			return 0, 0, "", false
 		}
-		totalRx += rx
-		totalTx += tx
-		found = append(found, dev)
-	}
-	if len(found) == 0 {
-		return 0, 0, "", false
-	}
-	// 如果配置了 net0，则必须读到 tap{vmid}i0，避免部分缺失导致基线错乱
-	if allowed["net0"] {
-		hasNet0 := false
-		for _, f := range found {
-			if f == tap0 {
-				hasNet0 = true
-				break
-			}
-		}
-		if !hasNet0 {
+		if rx > math.MaxUint64-totalRx || tx > math.MaxUint64-totalTx {
 			return 0, 0, "", false
 		}
+		totalRx += rx
+		totalTx += tx
+		perNIC.set(logical, rx, tx)
+		found = append(found, dev)
+	}
+	if len(found) == 0 || len(found) != len(allowed) {
+		return 0, 0, "", false
 	}
 	sort.Strings(found)
 	return totalRx, totalTx, strings.Join(found, ","), true
@@ -352,17 +390,16 @@ func applyNetstat(raw []byte, byKey map[GuestKey]*InstanceRule, out map[GuestKey
 			if !allowed[dev] {
 				continue
 			}
+			if pair.rx > math.MaxUint64-totalRx || pair.tx > math.MaxUint64-totalTx {
+				break
+			}
 			totalRx += pair.rx
 			totalTx += pair.tx
+			sample.perNIC.set(dev, pair.rx, pair.tx)
 			found = append(found, dev)
 		}
-		if len(found) == 0 {
+		if len(found) == 0 || len(found) != len(allowed) {
 			continue
-		}
-		if allowed["net0"] {
-			if _, ok := devs["net0"]; !ok {
-				continue
-			}
 		}
 		sort.Strings(found)
 		sample.NetRx = totalRx
@@ -405,18 +442,17 @@ func applyAgentPublicTraffic(samples []traffic.Sample, byName map[string]*Instan
 			if !exists || c.Generation == "" {
 				continue
 			}
+			if c.Rx > math.MaxUint64-totalRx || c.Tx > math.MaxUint64-totalTx {
+				break
+			}
 			totalRx += c.Rx
 			totalTx += c.Tx
+			sample.perNIC.set(pair.logical, c.Rx, c.Tx)
 			found = append(found, pair.iface)
 			gens = append(gens, pair.iface+":"+c.Generation)
 		}
-		if len(found) == 0 {
+		if len(found) == 0 || len(found) != len(allowed) {
 			continue
-		}
-		if allowed["net0"] {
-			if _, ok := ts.Interfaces["eth0"]; !ok {
-				continue
-			}
 		}
 		sample.NetRx = totalRx
 		sample.NetTx = totalTx

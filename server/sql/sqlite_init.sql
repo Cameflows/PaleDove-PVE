@@ -166,6 +166,7 @@ CREATE TABLE IF NOT EXISTS "Node" (
     "enabled" BOOLEAN NOT NULL DEFAULT true,
     "status" TEXT NOT NULL DEFAULT 'UNKNOWN',
     "protectionMode" TEXT NOT NULL DEFAULT 'panel',
+    "protectionDiskAgent" BOOLEAN NOT NULL DEFAULT FALSE,
     "protectionHandover" TEXT NOT NULL DEFAULT 'NONE',
     "protectionGeneration" BIGINT NOT NULL DEFAULT 1,
     "protectionRuleVersion" BIGINT NOT NULL DEFAULT 1,

@@ -408,6 +408,7 @@
   "limits.protectionNetwork": "请先设置网络带宽，临时限速须低于上下行非零上限的较小值。",
   "protection.reportTooLarge": "防护状态上报体积或条目数超过限制，请分批上报。",
   "protection.invalidGeneration": "防护执行代次无效，拒绝覆盖本地状态。",
+  "protection.busy": "防护执行方式正在交接或有指令尚未确认，请等待同步完成后重试。",
   "protection.invalidMode": "无效的防护执行方式，仅支持 agent 或 panel。",
   "protection.agentRequired": "需要已签名、在线且支持本地防护（resource-protection-v1）的宿主机 Agent 才能切换到宿主机本地执行。",
   "protection.agentOfflineRelease": "宿主机 Agent 当前离线，可能仍在宿主机本地执行防护。为避免双执行者冲突，请等待 Agent 恢复在线后再安全交接；若 Agent 已彻底停止或卸载，请确认后再使用强制切换。",

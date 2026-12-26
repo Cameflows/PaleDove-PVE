@@ -621,6 +621,48 @@ pub fn disk_limits(inst: &InstanceRow) -> PveDiskIoLimits {
     }
 }
 
+/// An Agent may have applied or recovered a cap since the last report.
+/// Preserve the live bandwidth on unrelated edits, including IOPS-only changes.
+pub fn merge_disk_config(
+    inst: &InstanceRow,
+    node: &NodeRow,
+    raw: &str,
+    old: Option<[i32; 2]>,
+) -> String {
+    if raw.contains("media=cdrom") || raw.contains(":cloudinit") {
+        return raw.to_owned();
+    }
+    let guarded = node.agent_manages_disk()
+        && (inst.protection_state.disk.is_some()
+            || super::protection::parse_rules(inst.resource_protection.as_ref()).disk.is_some_and(|r| r.enabled));
+    if !guarded {
+        return crate::pve::types::replace_disk_io(raw, Some(&disk_limits(inst)));
+    }
+    let mut parts: Vec<String> = raw.split(',').map(str::to_owned).collect();
+    for (i, (key, target)) in [
+        ("mbps_rd", inst.disk_read), ("mbps_wr", inst.disk_write),
+        ("iops_rd", inst.disk_read_iops), ("iops_wr", inst.disk_write_iops),
+    ].into_iter().enumerate() {
+        let prefix = format!("{key}=");
+        let live = parts.iter().find_map(|s| s.trim().strip_prefix(&prefix)?.parse::<f64>().ok()).unwrap_or(0.0);
+        if i < 2 {
+            let Some(prev) = old.map(|v| v[i]) else { continue };
+            if prev == target || (live > 0.0 && (target <= 0 || live < f64::from(target))
+                && (inst.protection_state.disk.is_some() || prev <= 0 || live < f64::from(prev))) {
+                continue;
+            }
+        }
+        if (live - f64::from(target)).abs() < 1e-6 {
+            continue;
+        }
+        parts.retain(|s| !s.trim().starts_with(&prefix));
+        if target > 0 {
+            parts.push(format!("{prefix}{target}"));
+        }
+    }
+    parts.join(",")
+}
+
 pub fn assert_disk_limits(
     disk_read: Option<i32>,
     disk_write: Option<i32>,

@@ -444,6 +444,7 @@ async fn do_place(
     tx.execute(
         r#"UPDATE "Instance"
            SET "nodeId" = $1, "vmid" = $2, "privateIp" = $3, "publicIpv6" = $4,
+               "protectionRuntime" = CASE WHEN "nodeId" <> $1 THEN NULL ELSE "protectionRuntime" END,
                "ipv6Prefixes" = $5, "sshPort" = $6, "trafficCounters" = NULL,
                "lastRxCounter" = 0, "lastTxCounter" = 0, "egressId" = $7, "updatedAt" = $8
            WHERE "id" = $9"#,

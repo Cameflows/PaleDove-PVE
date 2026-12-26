@@ -483,8 +483,11 @@ impl PveApi for MockPveClient {
         let mut st = self.load().await;
         let mut cfg = req.config;
         let root_key = if req.guest_type == PveGuestType::Lxc { "rootfs" } else { "scsi0" };
-        cfg.entry(root_key.into())
+        let root = cfg.entry(root_key.into())
             .or_insert_with(|| json!(format!("{}:vm-{}-disk-0,size={}G", req.storage_pool, req.vmid, req.disk_gb)));
+        if req.guest_type == PveGuestType::Qemu && req.disk_limits.is_some() {
+            *root = json!(super::types::replace_disk_io(&super::types::value_to_string(root), req.disk_limits.as_ref()));
+        }
         st.guests.insert(
             req.vmid,
             MockGuest {
@@ -546,10 +549,12 @@ impl PveApi for MockPveClient {
         if let Some(g) = st.guests.get_mut(&vmid) {
             if size_gb > g.disk_gb {
                 g.disk_gb = size_gb;
+                let cur = g.config.get(disk).map(value_to_string).unwrap_or_else(|| "local-lvm:disk-0".to_owned());
+                let mut parts: Vec<_> = cur.split(',').filter(|p| !p.starts_with("size=")).collect();
+                let size = format!("size={size_gb}G");
+                parts.push(&size);
+                g.config.insert(disk.into(), json!(parts.join(",")));
             }
-            let cur = g.config.get(disk).map(value_to_string).unwrap_or_default();
-            let base = cur.split(',').next().unwrap_or("local-lvm:disk-0");
-            g.config.insert(disk.into(), json!(format!("{base},size={size_gb}G")));
         }
         self.save(&st).await;
         Ok(())

@@ -8,7 +8,7 @@ use crate::error::AppError;
 use crate::i18n::{t, t_vars};
 use crate::pve::types::{
     build_pve_description, detect_qemu_root_key, parse_pve_disk_size_bytes, parse_pve_metadata,
-    replace_disk_io, value_to_string, PveApi, PveConfig, PveGuestType, PveInstanceFull,
+    value_to_string, PveApi, PveConfig, PveGuestType, PveInstanceFull,
     PveInstanceState,
 };
 use crate::services::allocation::ensure_nat_network;
@@ -16,7 +16,7 @@ use crate::services::gateway::sync_sites_safe;
 use crate::services::models::{InstanceRow, IpAddressRow, NodeRow};
 use crate::services::portmap::bump_portmap_version;
 use crate::services::spec::{
-    build_ipv6_net, build_limits_config, build_primary_net, container_security, disk_limits,
+    build_ipv6_net, build_limits_config, build_primary_net, container_security, merge_disk_config,
     is_volume_slot, split_pve_config,
 };
 use crate::shared::{is_nat_type, is_public_ipv4_mode, is_vm_type, parse_ipv6_list};
@@ -636,19 +636,13 @@ pub async fn sync_baseline(
         };
         root_key_out = root_key.clone();
         if vm {
-            let io = disk_limits(inst);
-            if let Some(cur) = remote.config.get(&root_key) {
-                set.insert(
-                    root_key.clone(),
-                    json!(replace_disk_io(&value_to_string(cur), Some(&io))),
-                );
-            }
             for (k, v) in &remote.config {
-                if is_volume_slot(k) && k.starts_with("scsi") {
-                    set.insert(
-                        k.clone(),
-                        json!(replace_disk_io(&value_to_string(v), Some(&io))),
-                    );
+                if k == &root_key || (is_volume_slot(k) && k.starts_with("scsi")) {
+                    let raw = value_to_string(v);
+                    let next = merge_disk_config(inst, node, &raw, None);
+                    if next != raw {
+                        set.insert(k.clone(), json!(next));
+                    }
                 }
             }
         }

@@ -547,6 +547,7 @@ impl Db {
         self.ensure_sqlite_column("Node", "ksmMode", "TEXT NOT NULL DEFAULT 'host'").await?;
         self.ensure_sqlite_column("Node", "trafficSource", "TEXT NOT NULL DEFAULT 'agent'").await?;
         self.ensure_sqlite_column("Node", "protectionMode", "TEXT NOT NULL DEFAULT 'panel'").await?;
+        self.ensure_sqlite_column("Node", "protectionDiskAgent", "BOOLEAN NOT NULL DEFAULT FALSE").await?;
         self.ensure_sqlite_column("Node", "protectionHandover", "TEXT NOT NULL DEFAULT 'NONE'").await?;
         self.ensure_sqlite_column("Node", "protectionGeneration", "BIGINT NOT NULL DEFAULT 1").await?;
         self.ensure_sqlite_column("Node", "protectionRuleVersion", "BIGINT NOT NULL DEFAULT 1").await?;

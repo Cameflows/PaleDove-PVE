@@ -148,6 +148,7 @@ pub struct NodeRow {
     pub enabled: bool,
     pub status: String,
     pub protection_mode: String,
+    pub protection_disk_agent: bool,
     pub protection_handover: String,
     pub protection_generation: i64,
     pub protection_rule_version: i64,
@@ -169,6 +170,10 @@ impl NodeRow {
 
     pub fn panel_manages_cpu_net_protection(&self) -> bool {
         self.protection_mode == "panel" && self.protection_handover == "NONE"
+    }
+
+    pub fn agent_manages_disk(&self) -> bool {
+        self.agent_manages_protection() && self.protection_disk_agent
     }
 
     pub fn to_conn(&self) -> crate::pve::NodeConn {
@@ -258,6 +263,7 @@ impl NodeRow {
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| "NONE".to_string()),
             protection_generation: r.opt_i64("protectionGeneration").unwrap_or(1).max(1),
+            protection_disk_agent: r.bool("protectionDiskAgent"),
             protection_rule_version: r.opt_i64("protectionRuleVersion").unwrap_or(1).max(1),
             protection_synced_version: r.opt_i64("protectionSyncedVersion"),
             protection_synced_at: r.opt_datetime("protectionSyncedAt"),

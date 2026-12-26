@@ -345,6 +345,8 @@ export interface ProtectionEventDTO {
 }
 
 export interface NodeProtectionOverviewDTO {
+  diskManaged: boolean;
+  diskAgentMissing: boolean;
   nodeId: number;
   mode: ProtectionExecutionMode;
   handover: ProtectionHandoverState;
@@ -375,6 +377,7 @@ export interface NodeProtectionOverviewDTO {
 }
 
 export interface InstanceProtectionResourceDTO {
+  diskRates: [number, number] | null;
   enabled: boolean;
   rule: ProtectionRule | null;
   status: ProtectionResourceStatus;
@@ -385,6 +388,7 @@ export interface InstanceProtectionResourceDTO {
   triggeredAt: number | null;
   until: number | null;
   appliedLimit: number | null;
+  effectiveLimit: number | null;
   normalLimit: number | null;
   reason: string | null;
   lastError: string | null;
@@ -400,6 +404,7 @@ export interface InstanceProtectionDetailDTO {
   agentOnline: boolean;
   stale: boolean;
   waitingSync: boolean;
+  diskAgentMissing: boolean;
   ruleVersion: number;
   syncedVersion: number | null;
   syncedAt: DateString | null;

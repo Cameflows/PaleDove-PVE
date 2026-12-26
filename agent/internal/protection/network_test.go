@@ -161,6 +161,8 @@ func TestCollectorExcludesVPCNet2AndHandlesMissingOrDeniedNetstat(t *testing.T) 
 	pveClient.RunSeparate = func(_ context.Context, _ string, args ...string) ([]byte, string, error) {
 		if len(args) >= 2 && args[0] == "get" {
 			switch args[1] {
+			case "/cluster/resources":
+				return []byte(`[{"node":"pve","type":"lxc","vmid":102,"status":"running","uptime":500,"cpu":0.3,"maxcpu":2}]`), "", nil
 			case "/nodes/pve/qemu":
 				return []byte(`[
 					{
@@ -225,6 +227,7 @@ func TestCollectorExcludesVPCNet2AndHandlesMissingOrDeniedNetstat(t *testing.T) 
 			},
 			{
 				InstanceID: 2, VMID: 102, Name: "ct102", Type: "lxc", Cores: 2, BandwidthIn: 100, BandwidthOut: 100,
+				CPU:        &Rule{Enabled: true},
 				PublicNICs: []string{"net0", "net1"},
 				Network:    &Rule{Enabled: true, Threshold: 90, DurationMinutes: 1, Limit: 10, RecoveryMinutes: 30},
 			},
@@ -237,6 +240,7 @@ func TestCollectorExcludesVPCNet2AndHandlesMissingOrDeniedNetstat(t *testing.T) 
 	}
 
 	col := NewPVECollector(pveClient, nil)
+	col.localNode = "pve"
 	samples, err := col.Collect(context.Background(), rules)
 	if err != nil {
 		t.Fatalf("Collect error: %v", err)
@@ -246,6 +250,18 @@ func TestCollectorExcludesVPCNet2AndHandlesMissingOrDeniedNetstat(t *testing.T) 
 	s101 := samples[GuestKey{Type: "qemu", VMID: 101}]
 	if !s101.NetValid || s101.NetRx != 4000 || s101.NetTx != 6000 {
 		t.Fatalf("vm101 unexpected net: %+v", s101)
+	}
+	var baseline NetBaseline
+	computeNetMbps(&baseline, s101, time.Second, 45*time.Second)
+	s101.perNIC[0][0] = 5
+	s101.perNIC[1][0] += 200_000_000
+	s101.NetRx = s101.perNIC[0][0] + s101.perNIC[1][0]
+	if _, ok := computeNetMbps(&baseline, s101, 11*time.Second, 45*time.Second); ok {
+		t.Fatal("a reset on net0 must invalidate the sample even when net1 compensates")
+	}
+	var counters nicCounters
+	if _, _, _, ok := parseQemuNICs([]byte(`{"tap101i0":{"netin":1,"netout":1}}`), 101, allowedPublicNICs(&rules.Instances[0]), &counters); ok {
+		t.Fatal("missing expected public net1 must invalidate the sample")
 	}
 	// LXC 102: net0 + net1 且去重，排除 net2
 	s102 := samples[GuestKey{Type: "lxc", VMID: 102}]

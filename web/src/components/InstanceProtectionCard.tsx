@@ -69,7 +69,7 @@ export function InstanceProtectionCard({ inst }: { inst: AdminInstanceDTO }) {
 
   const onRelease = async (kind: ProtectionKind) => {
     const label = t(`protection.${kind}`);
-    const isAgent = d?.mode === 'agent' && kind !== 'disk';
+    const isAgent = d?.[kind].source === 'agent';
     const ok = await confirm({
       title: t('instanceProtection.releaseTitle', { kind: label }),
       description: t(isAgent ? 'instanceProtection.releaseDescAgent' : 'instanceProtection.releaseDescPanel'),
@@ -82,6 +82,7 @@ export function InstanceProtectionCard({ inst }: { inst: AdminInstanceDTO }) {
     const unit = kind === 'cpu' ? '%' : kind === 'network' ? 'Mbps' : 'MB/s';
     const Icon = kind === 'cpu' ? Shield : kind === 'network' ? Radio : HardDrive;
     const hasCap = res.appliedLimit != null || res.status === 'LIMITED' || res.status === 'RESTORING';
+    const showStatus = res.enabled || hasCap || res.status === 'ERROR';
     const remainingMs = res.until ? Math.max(0, res.until - now) : 0;
     const observingMs = res.observingSince ? Math.max(0, now - res.observingSince) : 0;
 
@@ -91,8 +92,8 @@ export function InstanceProtectionCard({ inst }: { inst: AdminInstanceDTO }) {
           <div className="flex flex-wrap items-center gap-1.5">
             <Icon className="size-3.5 text-fg-2" aria-hidden />
             <span className="text-xs font-semibold text-fg">{t(`protection.${kind}`)}</span>
-            <Badge tone={res.enabled ? statusTone(res.status) : 'neutral'}>
-              {res.enabled ? t(`protection.status.${res.status}` as const) : t('protection.off')}
+            <Badge tone={showStatus ? statusTone(res.status) : 'neutral'}>
+              {showStatus ? t(`protection.status.${res.status}` as const) : t('protection.off')}
             </Badge>
             <Badge tone="neutral">
               {res.source === 'agent' ? 'Agent' : t('instanceProtection.sourcePanel')}
@@ -104,7 +105,7 @@ export function InstanceProtectionCard({ inst }: { inst: AdminInstanceDTO }) {
               variant="ghost"
               icon={<Unlock />}
               loading={release.isPending && release.variables === kind}
-              disabled={d?.mode === 'agent' && kind !== 'disk' && !d.agentOnline}
+              disabled={res.source === 'agent' && (d?.handover !== 'NONE' || !d.agentOnline || (kind === 'disk' && d.diskAgentMissing))}
               onClick={() => void onRelease(kind)}
             >
               {t('instanceProtection.releaseAction')}
@@ -128,7 +129,9 @@ export function InstanceProtectionCard({ inst }: { inst: AdminInstanceDTO }) {
           <div>
             <dt className="text-fg-3">{t('instanceProtection.normalLimit')}</dt>
             <dd className="tabular text-fg">
-              {res.normalLimit != null ? `${res.normalLimit} ${unit}` : t('nodeDetail.unlimited')}
+              {kind === 'disk'
+                ? t('instanceProtection.diskPair', { read: inst.diskRead || '—', write: inst.diskWrite || '—' })
+                : res.normalLimit != null ? `${res.normalLimit} ${unit}` : t('nodeDetail.unlimited')}
             </dd>
           </div>
           <div>
@@ -137,6 +140,30 @@ export function InstanceProtectionCard({ inst }: { inst: AdminInstanceDTO }) {
               {res.appliedLimit != null ? `${res.appliedLimit} ${unit}` : '—'}
             </dd>
           </div>
+          {kind === 'disk' && res.diskRates && (
+            <div>
+              <dt className="text-fg-3">{t('instanceProtection.diskRates')}</dt>
+              <dd className="tabular text-fg">
+                {t('instanceProtection.diskPair', { read: res.diskRates[0], write: res.diskRates[1] })}
+              </dd>
+            </div>
+          )}
+          {res.effectiveLimit != null && kind !== 'disk' && (
+            <div>
+              <dt className="text-fg-3">{t('instanceProtection.effectiveLimit')}</dt>
+              <dd className="tabular font-medium text-fg">
+                {kind === 'cpu'
+                  ? t('instanceProtection.cpuCores', { n: res.effectiveLimit })
+                  : t('instanceProtection.nicRate', { n: res.effectiveLimit })}
+              </dd>
+            </div>
+          )}
+          {res.sampledAt != null && (
+            <div>
+              <dt className="text-fg-3">{t('instanceProtection.sampledAt')}</dt>
+              <dd className="tabular text-fg">{dayjs(res.sampledAt).format('MM-DD HH:mm:ss')}</dd>
+            </div>
+          )}
           {res.status === 'OBSERVING' && res.observingSince != null && (
             <div>
               <dt className="text-fg-3">{t('instanceProtection.observingDuration')}</dt>
@@ -159,6 +186,9 @@ export function InstanceProtectionCard({ inst }: { inst: AdminInstanceDTO }) {
           )}
         </dl>
 
+        {kind === 'disk' && d?.diskAgentMissing && (
+          <p className="text-xs text-warning-text">{t('nodeProtection.diskAgentMissing')}</p>
+        )}
         {res.reason && (
           <p className="text-xs text-fg-3">
             {t('instanceProtection.reason')}: <span className="text-fg-2">{res.reason}</span>
@@ -182,6 +212,9 @@ export function InstanceProtectionCard({ inst }: { inst: AdminInstanceDTO }) {
             </Badge>
           )}
           {d?.stale && <Badge tone="warning">{t('protection.status.STALE')}</Badge>}
+          {d && d.handover !== 'NONE' && (
+            <Badge tone="primary">{t(d.handover === 'TO_AGENT' ? 'nodeProtection.handoverToAgent' : 'nodeProtection.handoverToPanel')}</Badge>
+          )}
           {d?.waitingSync && !d.stale && <Badge tone="primary">{t('protection.status.WAITING_SYNC')}</Badge>}
         </div>
         <div className="flex items-center gap-2 text-xs text-fg-3">

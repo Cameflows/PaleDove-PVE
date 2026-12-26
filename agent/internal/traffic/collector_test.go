@@ -160,6 +160,10 @@ func TestCounterDirectionsAndAtomicRules(t *testing.T) {
 		t.Fatalf("计费不应改变转发策略或包含 VPC：%s", script)
 	}
 	first := samples[0].Interfaces["eth0"].Generation
+	script = ""
+	if _, err := c.syncDevices(context.Background(), nil, []string{"1.1.1.1"}, true); err != nil || script != "" {
+		t.Fatalf("stale protection targets must preserve billing counters and exclusions: %v %s", err, script)
+	}
 	samples, err = c.collectDevices(context.Background(), []device{{"vm1", "eth0", "tap0", "ptest"}}, []string{"1.0.0.1"})
 	if err != nil {
 		t.Fatal(err)

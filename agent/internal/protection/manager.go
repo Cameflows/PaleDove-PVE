@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"log"
-	"math"
 	"net/http"
 	"sort"
 	"strconv"
@@ -16,6 +15,7 @@ import (
 
 	"github.com/paledove/agent/internal/logx"
 	"github.com/paledove/agent/internal/panel"
+	"github.com/paledove/agent/internal/pve"
 )
 
 const (
@@ -68,6 +68,16 @@ func (p *PanelClientAdapter) FetchRules(ctx context.Context) (*NodeRules, error)
 	if !isValidWireMode(rules.Mode) {
 		return nil, fmt.Errorf("防护规则包含未知执行模式 %q", rules.Mode)
 	}
+	local := pve.New().LocalNode()
+	if rules.PVENode == "" {
+		rules.PVENode = local
+	}
+	if (rules.Mode == ModeAgent || rules.Mode == ModeTakeover) && (rules.PVENode != local || !pve.ValidNodeName(local)) {
+		return nil, fmt.Errorf("防护规则节点 %q 与本机 %q 不一致，拒绝接管", rules.PVENode, local)
+	}
+	if rules.Instances == nil {
+		return nil, errors.New("签名防护规则缺少实例列表")
+	}
 	return &rules, nil
 }
 
@@ -118,6 +128,7 @@ type Manager struct {
 	needFullSync  bool
 	lastReportAt  time.Time
 	lastSyncAt    time.Time
+	hintMu        sync.Mutex
 	pendingHint   *Hint
 	hintCh        chan struct{}
 	flushCh       chan struct{}
@@ -148,9 +159,9 @@ func (m *Manager) NotifyHint(hint *Hint) {
 		return
 	}
 	cp := *hint
-	m.mu.Lock()
+	m.hintMu.Lock()
 	m.pendingHint = &cp
-	m.mu.Unlock()
+	m.hintMu.Unlock()
 	select {
 	case m.hintCh <- struct{}{}:
 	default:
@@ -172,34 +183,28 @@ func (m *Manager) Init(ctx context.Context) error {
 
 	loadedRules, rErr := m.store.LoadRules()
 	loadedState, sErr := m.store.LoadState()
-	if errors.Is(rErr, ErrCorruptStore) || errors.Is(sErr, ErrCorruptStore) {
+	if rErr != nil || sErr != nil {
 		m.corruptStore = true
 		m.nodeError = fmt.Sprintf("本地防护状态文件损坏，已停止盲目修改 PVE 配置：%v %v", rErr, sErr)
 		log.Printf("[protection] %s", m.nodeError)
 		return fmt.Errorf("%w", ErrCorruptStore)
-	}
-	if rErr != nil {
-		log.Printf("[protection] 读取 rules.json 失败：%v", rErr)
-	}
-	if sErr != nil {
-		log.Printf("[protection] 读取 state.json 失败：%v", sErr)
 	}
 
 	// 校验本地缓存是否属于当前面板和当前节点，防止重新注册到其他面板或节点时误用旧状态
 	expectedNodeID := m.panel.NodeID()
 	expectedURL := strings.TrimRight(m.panel.PanelURL(), "/")
 
-	if loadedRules != nil && expectedNodeID > 0 && loadedRules.NodeID != expectedNodeID {
-		log.Printf("[protection] 本地 rules.json 属于节点 %d（当前节点 %d），已忽略旧缓存", loadedRules.NodeID, expectedNodeID)
+	if !m.panel.Signed() || expectedNodeID <= 0 || expectedURL == "" || loadedRules == nil || loadedRules.NodeID != expectedNodeID {
 		loadedRules = nil
+		loadedState = nil
 	}
 	if loadedState != nil {
-		urlMismatch := loadedState.PanelURL != "" && expectedURL != "" && strings.TrimRight(loadedState.PanelURL, "/") != expectedURL
-		nodeMismatch := expectedNodeID > 0 && loadedState.NodeID > 0 && loadedState.NodeID != expectedNodeID
-		panelIDMismatch := loadedRules != nil && loadedState.PanelID != "" && loadedRules.PanelID != "" && loadedState.PanelID != loadedRules.PanelID
-		if urlMismatch || nodeMismatch || panelIDMismatch {
-			log.Printf("[protection] 本地 state.json 归属与当前面板/节点不匹配（stored node=%d url=%s），已隔离旧状态且不修改 PVE", loadedState.NodeID, loadedState.PanelURL)
+		if strings.TrimRight(loadedState.PanelURL, "/") != expectedURL || loadedState.NodeID != expectedNodeID ||
+			loadedState.PanelID != loadedRules.PanelID || loadedState.Generation != loadedRules.Generation ||
+			(loadedState.RuleVersion != 0 && loadedState.RuleVersion != loadedRules.Version) {
+			log.Printf("[protection] 规则与状态的面板、节点或版本不匹配，等待签名同步")
 			loadedState = nil
+			loadedRules = nil
 		}
 	}
 
@@ -212,11 +217,7 @@ func (m *Manager) Init(ctx context.Context) error {
 			HandledCommands: map[string]CommandResult{},
 			Instances:       map[int]*InstanceState{},
 		}
-		if loadedRules != nil {
-			loadedState.PanelID = loadedRules.PanelID
-			loadedState.Mode = loadedRules.Mode
-			loadedState.Generation = loadedRules.Generation
-		}
+		// 缺少匹配的 state.json 时无法确认面板 URL 和执行权，不得离线接管。
 	}
 	if loadedState.Instances == nil {
 		loadedState.Instances = map[int]*InstanceState{}
@@ -227,6 +228,7 @@ func (m *Manager) Init(ctx context.Context) error {
 
 	// 重启后清理未触发的观察计时（不延长、不清除已生效临时限制）
 	for _, ist := range loadedState.Instances {
+		resetDiskObservation(ist)
 		resetObservation(&ist.CPU)
 		if ist.CPU.Status == StatusObserving {
 			ist.CPU.Status = StatusNormal
@@ -245,10 +247,10 @@ func (m *Manager) Init(ctx context.Context) error {
 	}
 
 	// 启动后立即处理崩溃遗留意图与已到期限制（无需等待面板上线）
-	if m.rules != nil && (m.state.Mode == ModeAgent || m.state.Mode == ModeTakeover) {
+	if m.rules != nil && (m.rules.Mode == ModeAgent || m.rules.Mode == ModeTakeover) && (m.state.Mode == ModeAgent || m.state.Mode == ModeTakeover) {
 		m.reconcilePendingIntentsLocked(ctx)
 		m.restoreExpiredOnStartupLocked(ctx)
-		_ = m.store.SaveState(m.state)
+		return m.store.SaveState(m.state)
 	}
 	return nil
 }
@@ -258,25 +260,23 @@ func (m *Manager) Run(ctx context.Context) {
 	if err := m.Init(ctx); err != nil && !errors.Is(err, ErrCorruptStore) {
 		log.Printf("[protection] 初始化警告：%v", err)
 	}
-	// 启动后尝试拉取一次最新规则（失败不影响已缓存规则本地运行）
-	if m.panel.Signed() {
-		_ = m.SyncRules(ctx)
-	}
-
 	m.mu.Lock()
 	period := m.currentPeriod
 	m.mu.Unlock()
 
+	// 网络 I/O 与采样使用不同的循环，面板超时不会占用本地恢复的时间窗口。
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		m.runPanelSync(ctx)
+	}()
 	sampleTicker := time.NewTicker(period)
-	reconcileTicker := time.NewTicker(periodicReconcileEvery)
-	reportTicker := time.NewTicker(periodicReportEvery)
 	defer sampleTicker.Stop()
-	defer reconcileTicker.Stop()
-	defer reportTicker.Stop()
 
 	for {
 		select {
 		case <-ctx.Done():
+			<-done
 			m.mu.Lock()
 			if m.state != nil && !m.corruptStore {
 				_ = m.store.SaveState(m.state)
@@ -287,12 +287,27 @@ func (m *Manager) Run(ctx context.Context) {
 		case nextPeriod := <-m.intervalCh:
 			sampleTicker.Reset(nextPeriod)
 
-		case <-m.hintCh:
-			m.handleHint(ctx)
-
 		case <-sampleTicker.C:
 			m.Step(ctx)
+		}
+	}
+}
 
+func (m *Manager) runPanelSync(ctx context.Context) {
+	if !m.panel.Signed() {
+		return
+	}
+	reconcileTicker := time.NewTicker(periodicReconcileEvery)
+	reportTicker := time.NewTicker(periodicReportEvery)
+	defer reconcileTicker.Stop()
+	defer reportTicker.Stop()
+	_ = m.SyncRules(ctx)
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-m.hintCh:
+			m.handleHint(ctx)
 		case <-m.flushCh:
 			_ = m.FlushReports(ctx, false)
 
@@ -302,9 +317,7 @@ func (m *Manager) Run(ctx context.Context) {
 			}
 
 		case <-reportTicker.C:
-			if m.panel.Signed() {
-				_ = m.FlushReports(ctx, false)
-			}
+			_ = m.FlushReports(ctx, true)
 		}
 	}
 }
@@ -327,9 +340,11 @@ func (m *Manager) setIntervalLocked(sec int) {
 }
 
 func (m *Manager) handleHint(ctx context.Context) {
-	m.mu.Lock()
+	m.hintMu.Lock()
 	hint := m.pendingHint
 	m.pendingHint = nil
+	m.hintMu.Unlock()
+	m.mu.Lock()
 	needSync := false
 	if hint != nil {
 		if hint.Interval > 0 {
@@ -339,7 +354,7 @@ func (m *Manager) handleHint(ctx context.Context) {
 			needSync = true
 		} else if hint.Generation > m.state.Generation ||
 			(hint.Generation == m.state.Generation && hint.Version > m.rules.Version) ||
-			hint.Mode != m.state.Mode {
+			hint.Mode != m.rules.Mode {
 			needSync = true
 		}
 	}
@@ -392,12 +407,14 @@ func (m *Manager) SyncRules(ctx context.Context) error {
 	}
 	// 防止跨面板规则意外覆盖
 	if m.state != nil && m.state.PanelID != "" && newRules.PanelID != m.state.PanelID && m.state.Generation > 0 {
-		log.Printf("[protection] 检测到面板标识变化（%s -> %s），重置本地绑定并采用新签名规则", m.state.PanelID, newRules.PanelID)
-		m.state.Instances = map[int]*InstanceState{}
-		m.state.HandledCommands = map[string]CommandResult{}
-		m.state.PendingEvents = nil
+		return errors.New("防护规则面板标识不匹配，拒绝覆盖已绑定规则")
 	}
 
+	// 意图写入前，必须能从磁盘找到与之对应的恢复基准。
+	if err := m.store.SaveRules(newRules); err != nil {
+		m.syncedOnce = false
+		return fmt.Errorf("保存防护规则失败：%w", err)
+	}
 	// 如果之前因为本地文件损坏暂停写入，收到全新合法签名规则后可安全重建
 	if m.corruptStore {
 		m.corruptStore = false
@@ -409,10 +426,20 @@ func (m *Manager) SyncRules(ctx context.Context) error {
 			Instances:       map[int]*InstanceState{},
 		}
 	}
+	previous := m.rules
+	newOwner := m.state.Mode != ModeAgent || m.state.Generation != newRules.Generation
+	if newOwner && (newRules.Mode == ModeTakeover || newRules.Mode == ModeAgent) {
+		m.state.Instances = map[int]*InstanceState{}
+	}
+	if previous == nil || previous.Version != newRules.Version || previous.Mode != newRules.Mode || m.state.Generation != newRules.Generation {
+		m.needFullSync = true
+	}
+	m.state.Seq = max(m.state.Seq, newRules.LastSeq)
 	m.state.PanelID = newRules.PanelID
 	m.state.PanelURL = strings.TrimRight(m.panel.PanelURL(), "/")
 	m.state.NodeID = newRules.NodeID
 	m.state.Generation = newRules.Generation
+	m.state.RuleVersion = newRules.Version
 	if newRules.Interval > 0 {
 		m.setIntervalLocked(newRules.Interval)
 	}
@@ -426,12 +453,27 @@ func (m *Manager) SyncRules(ctx context.Context) error {
 	case ModeRelease:
 		// 优雅释放执行权回面板：立即停止新判定，同步全部生效限制并发送 RELEASE 确认
 		m.state.Mode = ModePanel
+		m.state.PendingAck = nil
+		m.reconcilePendingIntentsLocked(ctx)
+		for i := range newRules.Instances {
+			inst := &newRules.Instances[i]
+			st := m.state.Instances[inst.InstanceID]
+			if st != nil && st.Name == inst.Name && st.Type == inst.Type && st.VMID == inst.VMID &&
+				(st.CPU.PendingIntent != nil || st.Network.PendingIntent != nil || st.Disk.PendingIntent != nil) {
+				m.syncedOnce = false
+				if err := m.store.SaveState(m.state); err != nil {
+					return err
+				}
+				return errors.New("仍有未确认的 PVE 写入，暂缓交接")
+			}
+		}
 		m.state.PendingAck = &HandoverAck{
 			Action:      "RELEASE",
 			Generation:  newRules.Generation,
 			RuleVersion: newRules.Version,
 		}
 		for _, ist := range m.state.Instances {
+			resetDiskObservation(ist)
 			resetObservation(&ist.CPU)
 			if ist.CPU.Status == StatusObserving {
 				ist.CPU.Status = StatusNormal
@@ -443,45 +485,33 @@ func (m *Manager) SyncRules(ctx context.Context) error {
 			ist.Dirty = true
 		}
 		m.needFullSync = true
-		_ = m.store.SaveRules(m.rules)
-		_ = m.store.SaveState(m.state)
-		m.signalFlush()
-		return nil
-
 	case ModePanel:
 		m.state.Mode = ModePanel
 		m.state.PendingAck = nil
-		_ = m.store.SaveRules(m.rules)
-		_ = m.store.SaveState(m.state)
-		return nil
+		m.state.Instances = map[int]*InstanceState{}
+		m.needFullSync = false
 
 	case ModeTakeover:
 		m.state.Mode = ModeAgent
-		m.reconcileRulesLocked(ctx, newRules, true)
+		m.reconcileRulesLocked(ctx, newRules, previous)
 		m.state.PendingAck = &HandoverAck{
 			Action:      "TAKEOVER",
 			Generation:  newRules.Generation,
 			RuleVersion: newRules.Version,
 		}
 		m.needFullSync = true
-		_ = m.store.SaveRules(m.rules)
-		_ = m.store.SaveState(m.state)
-		m.signalFlush()
-		return nil
-
 	case ModeAgent:
 		m.state.Mode = ModeAgent
-		if m.state.PendingAck != nil && m.state.PendingAck.Generation < newRules.Generation {
-			m.state.PendingAck = nil
-		}
-		m.reconcileRulesLocked(ctx, newRules, false)
+		m.state.PendingAck = nil
+		m.reconcileRulesLocked(ctx, newRules, previous)
 		m.executeCommandsLocked(ctx, newRules)
-		_ = m.store.SaveRules(m.rules)
-		_ = m.store.SaveState(m.state)
-		if m.needFullSync || m.hasDirtyLocked() {
-			m.signalFlush()
-		}
-		return nil
+	}
+	if err := m.store.SaveState(m.state); err != nil {
+		m.syncedOnce = false
+		return fmt.Errorf("保存防护状态失败：%w", err)
+	}
+	if m.needFullSync || m.hasDirtyLocked() {
+		m.signalFlush()
 	}
 	return nil
 }
@@ -489,14 +519,25 @@ func (m *Manager) SyncRules(ctx context.Context) error {
 // reconcileRulesLocked 对齐面板最新实例列表与规则：
 // - 不再存在于本节点列表中的实例（已删除或已迁走）：停止跟踪，绝不修改其 PVE 配置；
 // - 仍在列表中的实例：合并接管初始限额、规则未变时保留计时、规则禁用时立即恢复、基础配额更严格时立即收紧。
-func (m *Manager) reconcileRulesLocked(ctx context.Context, rules *NodeRules, isTakeover bool) {
+func (m *Manager) reconcileRulesLocked(ctx context.Context, rules, previous *NodeRules) {
 	nowMs := m.clock.Now().UnixMilli()
 	activeIDs := map[int]bool{}
+	old := map[int]*InstanceRule{}
+	if previous != nil {
+		for i := range previous.Instances {
+			r := &previous.Instances[i]
+			old[r.InstanceID] = r
+		}
+	}
 	for i := range rules.Instances {
 		inst := &rules.Instances[i]
 		activeIDs[inst.InstanceID] = true
 
 		ist, exists := m.state.Instances[inst.InstanceID]
+		if exists && (ist.VMID != inst.VMID || ist.Type != inst.Type || ist.Name != inst.Name ||
+			(ist.LastReinstallAt != inst.LastReinstallAt && inst.LastReinstallAt > 0)) {
+			exists = false
+		}
 		if !exists {
 			ist = &InstanceState{
 				InstanceID: inst.InstanceID,
@@ -508,27 +549,27 @@ func (m *Manager) reconcileRulesLocked(ctx context.Context, rules *NodeRules, is
 			}
 			m.state.Instances[inst.InstanceID] = ist
 		}
-		// 若同 ID 实例 VMID 变化（例如重装/迁回），清理旧的观察基线
-		if ist.VMID != inst.VMID || ist.Type != inst.Type {
-			resetObservation(&ist.CPU)
-			resetObservation(&ist.Network)
-			ist.netBaseline = NetBaseline{}
-		}
 		ist.VMID = inst.VMID
 		ist.Name = inst.Name
 		ist.Type = inst.Type
 		ist.LastRuleVersion = rules.Version
+		ist.LastReinstallAt = inst.LastReinstallAt
 
 		// 规则内容变化时重置未触发的观察计时；内容未变时保留观察计时和恢复时间！
-		if !rulesEqual(ist.LastCPURule, inst.CPU) {
+		prev := old[inst.InstanceID]
+		if !rulesEqual(ist.LastCPURule, inst.CPU) || prev == nil || prev.Cores != inst.Cores ||
+			ComputeCPULimit(prev.Cores, prev.CPUAllowance) != ComputeCPULimit(inst.Cores, inst.CPUAllowance) {
 			resetObservation(&ist.CPU)
 			if ist.CPU.Status == StatusObserving {
 				ist.CPU.Status = StatusNormal
 			}
 			ist.LastCPURule = cloneRule(inst.CPU)
 		}
-		if !rulesEqual(ist.LastNetRule, inst.Network) {
+		if !rulesEqual(ist.LastNetRule, inst.Network) || prev == nil || prev.BandwidthIn != inst.BandwidthIn ||
+			prev.BandwidthOut != inst.BandwidthOut || previous.TrafficSource != rules.TrafficSource ||
+			strings.Join(prev.PublicNICs, ",") != strings.Join(inst.PublicNICs, ",") {
 			resetObservation(&ist.Network)
+			ist.netBaseline = NetBaseline{}
 			if ist.Network.Status == StatusObserving {
 				ist.Network.Status = StatusNormal
 			}
@@ -536,8 +577,8 @@ func (m *Manager) reconcileRulesLocked(ctx context.Context, rules *NodeRules, is
 		}
 
 		// 接管时继承面板已生效的临时限额及剩余恢复时间（若本地已有未过期记录则不延长）
-		if isTakeover {
-			if cap := inst.InitialCaps.CPU; cap != nil && cap.Limit > 0 && cap.Until > nowMs && ist.CPU.AppliedLimit == nil {
+		if !exists {
+			if cap := inst.InitialCaps.CPU; cap != nil && cap.Limit > 0 && cap.Until > 0 {
 				ist.CPU.Status = StatusLimited
 				ist.CPU.AppliedLimit = intPtr(cap.Limit)
 				ist.CPU.Until = cap.Until
@@ -547,7 +588,7 @@ func (m *Manager) reconcileRulesLocked(ctx context.Context, rules *NodeRules, is
 				ist.CPU.Reason = "从面板接管已生效的 CPU 临时限制"
 				ist.Dirty = true
 			}
-			if cap := inst.InitialCaps.Network; cap != nil && cap.Limit > 0 && cap.Until > nowMs && ist.Network.AppliedLimit == nil {
+			if cap := inst.InitialCaps.Network; cap != nil && cap.Limit > 0 && cap.Until > 0 {
 				ist.Network.Status = StatusLimited
 				ist.Network.AppliedLimit = intPtr(cap.Limit)
 				ist.Network.Until = cap.Until
@@ -568,15 +609,9 @@ func (m *Manager) reconcileRulesLocked(ctx context.Context, rules *NodeRules, is
 				ist.CPU.Status = StatusRestoring
 				needCPU = true
 				cpuRestore = true
-			} else if isTakeover {
-				needCPU = true
 			} else {
-				// 若管理员把基础配额调得比当前临时限额还低，立即收紧 PVE 生效值
-				eff := EffectiveCPULimit(inst.Cores, inst.CPUAllowance, ist.CPU.AppliedLimit)
-				capOnly := ComputeCPULimit(inst.Cores, ist.CPU.AppliedLimit)
-				if eff < capOnly-1e-6 {
-					needCPU = true
-				}
+				// 核数变化或快照还原后重新计算，执行器会跳过无变化写入。
+				needCPU = true
 			}
 		}
 
@@ -586,21 +621,30 @@ func (m *Manager) reconcileRulesLocked(ctx context.Context, rules *NodeRules, is
 				ist.Network.Status = StatusRestoring
 				needNet = true
 				netRestore = true
-			} else if isTakeover {
-				needNet = true
 			} else {
 				// 流量超额限速与临时防护叠加：若超额限速更严格，确保立即下发最严格值
 				needNet = true
 			}
 		}
 
-		if needCPU || needNet {
+		var disk *PendingIntent
+		if rules.DiskManaged && inst.Type == "qemu" {
+			disk = reconcileDisk(inst, prev, ist, !ist.DiskManaged, nowMs)
+			ist.DiskManaged = true
+		} else {
+			ist.DiskManaged = false
+			ist.Disk = ResourceState{Status: StatusNormal}
+		}
+		needCPU = needCPU && ist.CPU.PendingIntent == nil
+		needNet = needNet && ist.Network.PendingIntent == nil
+		if needCPU || needNet || disk != nil {
 			m.applyInstanceChangesLocked(ctx, inst, ist, changePlan{
+				disk:       disk,
 				applyCPU:   needCPU && !cpuRestore,
-				restoreCPU: cpuRestore,
+				restoreCPU: needCPU && cpuRestore,
 				cpuReason:  "规则同步与对账",
 				applyNet:   needNet && !netRestore,
-				restoreNet: netRestore,
+				restoreNet: needNet && netRestore,
 				netReason:  "规则同步与对账",
 			})
 		}
@@ -623,13 +667,10 @@ func (m *Manager) Step(ctx context.Context) {
 	if m.corruptStore || m.rules == nil || m.state == nil {
 		return
 	}
-	if m.state.Mode != ModeAgent && m.state.Mode != ModeTakeover {
+	if m.state.Mode != ModeAgent || (m.rules.Mode != ModeAgent && m.rules.Mode != ModeTakeover) {
 		return
 	}
 
-	now := m.clock.Now()
-	nowMs := now.UnixMilli()
-	mono := m.clock.Mono()
 	maxGap := m.currentPeriod * 3
 	if maxGap < 45*time.Second {
 		maxGap = 45 * time.Second
@@ -642,6 +683,9 @@ func (m *Manager) Step(ctx context.Context) {
 	collectCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	samples, collectErr := m.collector.Collect(collectCtx, m.rules)
 	cancel()
+	now := m.clock.Now()
+	nowMs := now.UnixMilli()
+	mono := m.clock.Mono()
 	if collectErr != nil {
 		m.nodeError = logx.Truncate(collectErr.Error(), 400)
 		logx.Once("protection-collect:"+m.nodeError, "[protection] 指标采集部分异常（已有临时限制仍会到期恢复）：%v", collectErr)
@@ -649,7 +693,7 @@ func (m *Manager) Step(ctx context.Context) {
 		m.nodeError = ""
 	}
 
-	// 分别评估每台实例的 CPU 与网络状态机（两者完全独立，但同周期同时变化时合并一次 PVE 更新）
+	// 独立判断各类资源，同周期的变更合并为一次 PVE 更新。
 	var immediateFlush bool
 	for i := range m.rules.Instances {
 		inst := &m.rules.Instances[i]
@@ -670,8 +714,21 @@ func (m *Manager) Step(ctx context.Context) {
 		}
 
 		sample, hasSample := samples[GuestKey{Type: inst.Type, VMID: inst.VMID}]
-		cpuDec := EvaluateCPU(inst, &ist.CPU, sample, hasSample, now, mono, maxGap)
-		netDec := EvaluateNetwork(inst, &ist.Network, &ist.netBaseline, sample, hasSample, now, mono, maxGap)
+		var cpuDec, netDec EvalDecision
+		if ist.CPU.PendingIntent == nil {
+			cpuDec = EvaluateCPU(inst, &ist.CPU, sample, hasSample, now, mono, maxGap)
+		}
+		if ist.Network.PendingIntent == nil {
+			netDec = EvaluateNetwork(inst, &ist.Network, &ist.netBaseline, sample, hasSample, now, mono, maxGap)
+		}
+		var disk *PendingIntent
+		if m.rules.DiskManaged && inst.Type == "qemu" {
+			oldStatus := ist.Disk.Status
+			disk = evaluateDisk(inst, ist, sample, now, mono, maxGap)
+			if oldStatus != ist.Disk.Status {
+				ist.Dirty = true
+			}
+		}
 
 		if cpuDec.StateChanged || netDec.StateChanged {
 			ist.Dirty = true
@@ -681,8 +738,9 @@ func (m *Manager) Step(ctx context.Context) {
 		canExecCPU := (cpuDec.NeedApply || cpuDec.NeedRestore) && (ist.CPU.NextRetryAt == 0 || nowMs >= ist.CPU.NextRetryAt)
 		canExecNet := (netDec.NeedApply || netDec.NeedRestore) && (ist.Network.NextRetryAt == 0 || nowMs >= ist.Network.NextRetryAt)
 
-		if canExecCPU || canExecNet {
+		if canExecCPU || canExecNet || disk != nil {
 			plan := changePlan{
+				disk:       disk,
 				applyCPU:   canExecCPU && cpuDec.NeedApply,
 				restoreCPU: canExecCPU && cpuDec.NeedRestore,
 				cpuLimit:   cpuDec.TargetLimit,
@@ -700,8 +758,12 @@ func (m *Manager) Step(ctx context.Context) {
 		}
 	}
 
-	m.state.UpdatedAt = nowMs
-	_ = m.store.SaveState(m.state)
+	if len(m.rules.Instances) > 0 {
+		if err := m.store.SaveState(m.state); err != nil {
+			m.nodeError = fmt.Sprintf("保存防护状态失败：%v", err)
+			logx.Once("protection-state-save", "[protection] %s", m.nodeError)
+		}
+	}
 
 	if immediateFlush {
 		m.signalFlush()
@@ -709,6 +771,7 @@ func (m *Manager) Step(ctx context.Context) {
 }
 
 type changePlan struct {
+	disk       *PendingIntent
 	applyCPU   bool
 	restoreCPU bool
 	cpuLimit   *int
@@ -724,7 +787,7 @@ type changePlan struct {
 	netCmdID   string
 }
 
-// applyInstanceChangesLocked 执行单台实例的 CPU/网络合并 PVE 写入：
+// applyInstanceChangesLocked 合并单台实例的 CPU、网络与硬盘变更：
 // 1. 写入 PVE 前先持久化 PendingIntent；
 // 2. 调用 PVE 原生接口（身份校验 + digest + UPID 等待）；
 // 3. 成功后更新最终状态与事件；失败时保留待恢复/限额状态并按退避策略重试。
@@ -756,6 +819,9 @@ func (m *Manager) applyInstanceChangesLocked(ctx context.Context, inst *Instance
 				until = ist.CPU.Until
 			}
 			triggeredAt = ist.CPU.TriggeredAt
+			if pending := ist.CPU.PendingIntent; pending != nil {
+				triggeredAt = pending.TriggeredAt
+			}
 			if triggeredAt == 0 {
 				triggeredAt = nowMs
 			}
@@ -795,6 +861,9 @@ func (m *Manager) applyInstanceChangesLocked(ctx context.Context, inst *Instance
 				until = ist.Network.Until
 			}
 			triggeredAt = ist.Network.TriggeredAt
+			if pending := ist.Network.PendingIntent; pending != nil {
+				triggeredAt = pending.TriggeredAt
+			}
 			if triggeredAt == 0 {
 				triggeredAt = nowMs
 			}
@@ -823,18 +892,36 @@ func (m *Manager) applyInstanceChangesLocked(ctx context.Context, inst *Instance
 		}
 	}
 
+	if plan.disk != nil {
+		limits := diskTargets(inst, plan.disk.AppliedLimit)
+		req.DiskLimits = &limits
+		ist.Disk.PendingIntent = plan.disk
+	}
 	// 写入 PVE 前先持久化待执行意图，保证写入 PVE 后崩溃也可对账恢复
 	m.state.UpdatedAt = nowMs
-	_ = m.store.SaveState(m.state)
+	err := m.store.SaveState(m.state)
+	if err == nil {
+		execCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		err = m.executor.Apply(execCtx, req)
+		cancel()
+	} else {
+		err = fmt.Errorf("未能保存恢复信息，已阻止 PVE 写入：%w", err)
+	}
 
-	execCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	err := m.executor.Apply(execCtx, req)
-	cancel()
-
+	if plan.disk != nil {
+		m.finishDiskLocked(ist, plan.disk, nowMs, err)
+		// 在本地解析磁盘配置时失败，尚未写入 PVE。避免阻塞其他资源的到期恢复。
+		if errors.Is(err, errDiskConfig) && (req.SetCPULimit != nil || req.UpdateNetwork) {
+			req.DiskLimits = nil
+			execCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+			err = m.executor.Apply(execCtx, req)
+			cancel()
+		}
+	}
 	if err != nil {
 		errText := logx.Truncate(err.Error(), 400)
 		if plan.applyCPU || plan.restoreCPU {
-			ist.CPU.PendingIntent = nil
+			// 超时可能发生在 PVE 已写入后，保留原始意图与截止时间，退避后再核验。
 			ist.CPU.LastError = errText
 			ist.CPU.RetryCount++
 			ist.CPU.NextRetryAt = nowMs + backoffDuration(ist.CPU.RetryCount).Milliseconds()
@@ -859,7 +946,6 @@ func (m *Manager) applyInstanceChangesLocked(ctx context.Context, inst *Instance
 			})
 		}
 		if plan.applyNet || plan.restoreNet {
-			ist.Network.PendingIntent = nil
 			ist.Network.LastError = errText
 			ist.Network.RetryCount++
 			ist.Network.NextRetryAt = nowMs + backoffDuration(ist.Network.RetryCount).Milliseconds()
@@ -895,6 +981,7 @@ func (m *Manager) applyInstanceChangesLocked(ctx context.Context, inst *Instance
 		ist.CPU.PendingIntent = nil
 		ist.CPU.Status = StatusLimited
 		ist.CPU.AppliedLimit = cloneIntPtr(intent.AppliedLimit)
+		ist.CPU.EffectiveLimit = cloneFloatPtr(req.SetCPULimit)
 		ist.CPU.TriggeredAt = intent.TriggeredAt
 		ist.CPU.Until = intent.Until
 		ist.CPU.Reason = plan.cpuReason
@@ -924,6 +1011,7 @@ func (m *Manager) applyInstanceChangesLocked(ctx context.Context, inst *Instance
 		ist.CPU.PendingIntent = nil
 		ist.CPU.Status = StatusNormal
 		ist.CPU.AppliedLimit = nil
+		ist.CPU.EffectiveLimit = nil
 		ist.CPU.TriggeredAt = 0
 		ist.CPU.Until = 0
 		ist.CPU.Reason = plan.cpuReason
@@ -951,6 +1039,9 @@ func (m *Manager) applyInstanceChangesLocked(ctx context.Context, inst *Instance
 		ist.Network.PendingIntent = nil
 		ist.Network.Status = StatusLimited
 		ist.Network.AppliedLimit = cloneIntPtr(intent.AppliedLimit)
+		if req.TargetNetRateMBS != nil {
+			ist.Network.EffectiveLimit = float64Ptr(*req.TargetNetRateMBS * 8)
+		}
 		ist.Network.TriggeredAt = intent.TriggeredAt
 		ist.Network.Until = intent.Until
 		ist.Network.Reason = plan.netReason
@@ -981,6 +1072,7 @@ func (m *Manager) applyInstanceChangesLocked(ctx context.Context, inst *Instance
 		ist.Network.PendingIntent = nil
 		ist.Network.Status = StatusNormal
 		ist.Network.AppliedLimit = nil
+		ist.Network.EffectiveLimit = nil
 		ist.Network.TriggeredAt = 0
 		ist.Network.Until = 0
 		ist.Network.Reason = plan.netReason
@@ -1006,172 +1098,47 @@ func (m *Manager) applyInstanceChangesLocked(ctx context.Context, inst *Instance
 	return true
 }
 
-// reconcilePendingIntentsLocked 处理“写入 PVE 成功但 Agent 随后崩溃”的恢复对账：
-// 读取当前 PVE 配置，若已达到意图目标则直接提交状态，否则重试执行。
+// 重放未确认的意图。Apply 会逐项检查实例归属、CPU 和所有公网网卡，
+// 已经生效的目标只读不写。过期或已关闭的限制直接恢复最新基础配置。
 func (m *Manager) reconcilePendingIntentsLocked(ctx context.Context) {
-	if m.rules == nil {
-		return
-	}
-	byID := map[int]*InstanceRule{}
+	now := m.clock.Now().UnixMilli()
 	for i := range m.rules.Instances {
-		byID[m.rules.Instances[i].InstanceID] = &m.rules.Instances[i]
-	}
-	nowMs := m.clock.Now().UnixMilli()
-	for id, ist := range m.state.Instances {
-		if ist.CPU.PendingIntent == nil && ist.Network.PendingIntent == nil {
+		inst := &m.rules.Instances[i]
+		ist := m.state.Instances[inst.InstanceID]
+		if ist == nil || ist.VMID != inst.VMID || ist.Name != inst.Name || ist.Type != inst.Type {
 			continue
 		}
-		inst, ok := byID[id]
-		if !ok {
-			ist.CPU.PendingIntent = nil
-			ist.Network.PendingIntent = nil
-			continue
-		}
-		readCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-		cfg, err := m.executor.ReadConfig(readCtx, m.rules.PVENode, inst.Type, inst.VMID)
-		cancel()
-
 		var plan changePlan
-		if intent := ist.CPU.PendingIntent; intent != nil {
-			matched := false
-			if err == nil && intent.TargetCPULimit != nil {
-				cur := 0.0
-				if cfg.HasCPULimit {
-					cur = cfg.CPULimit
-				}
-				if math.Abs(cur-*intent.TargetCPULimit) < 1e-6 {
-					matched = true
-				}
-			}
-			if matched {
-				// PVE 写入在崩溃前已生效，直接提交本地状态，避免重复写 PVE 或重复延长恢复时间
-				ist.CPU.PendingIntent = nil
-				if intent.Action == "APPLY" {
-					ist.CPU.Status = StatusLimited
-					ist.CPU.AppliedLimit = cloneIntPtr(intent.AppliedLimit)
-					ist.CPU.TriggeredAt = intent.TriggeredAt
-					ist.CPU.Until = intent.Until
-					ist.CPU.Reason = intent.Reason
-					ist.CPU.LastError = ""
-					m.enqueueEventLocked(PendingEvent{
-						EventKey:   fmt.Sprintf("trig-%d-%d-cpu-%d", m.state.Generation, inst.InstanceID, intent.TriggeredAt),
-						InstanceID: intPtr(inst.InstanceID),
-						VMID:       intPtr(inst.VMID),
-						Name:       inst.Name,
-						Kind:       "cpu",
-						Action:     "TRIGGERED",
-						LimitValue: cloneIntPtr(intent.AppliedLimit),
-						Reason:     intent.Reason,
-						OccurredAt: nowMs,
-					})
-				} else {
-					ist.CPU.Status = StatusNormal
-					ist.CPU.AppliedLimit = nil
-					ist.CPU.TriggeredAt = 0
-					ist.CPU.Until = 0
-					ist.CPU.Reason = intent.Reason
-					ist.CPU.LastError = ""
-					act := "RECOVERED"
-					if intent.Action == "RELEASE" {
-						act = "RELEASED"
-					}
-					m.enqueueEventLocked(PendingEvent{
-						EventKey:   fmt.Sprintf("%s-%d-%d-cpu-%d", strings.ToLower(act), m.state.Generation, inst.InstanceID, intent.CreatedAt),
-						InstanceID: intPtr(inst.InstanceID),
-						VMID:       intPtr(inst.VMID),
-						Name:       inst.Name,
-						Kind:       "cpu",
-						Action:     act,
-						Reason:     intent.Reason,
-						OccurredAt: nowMs,
-					})
-				}
-				ist.Dirty = true
+		if p := ist.CPU.PendingIntent; p != nil && (now >= ist.CPU.NextRetryAt || (p.Action == "APPLY" && now >= p.Until)) {
+			plan.cpuReason, plan.cpuCmdID = p.Reason, p.CommandID
+			if p.Action == "APPLY" && p.Until > now && inst.CPU != nil && inst.CPU.Enabled {
+				plan.applyCPU, plan.cpuLimit, plan.cpuUntil = true, p.AppliedLimit, p.Until
 			} else {
-				if intent.Action == "APPLY" {
-					plan.applyCPU = true
-					plan.cpuLimit = cloneIntPtr(intent.AppliedLimit)
-					plan.cpuUntil = intent.Until
-					plan.cpuReason = intent.Reason
+				plan.restoreCPU = true
+			}
+		}
+		if p := ist.Network.PendingIntent; p != nil && (now >= ist.Network.NextRetryAt || (p.Action == "APPLY" && now >= p.Until)) {
+			plan.netReason, plan.netCmdID = p.Reason, p.CommandID
+			if p.Action == "APPLY" && p.Until > now && inst.Network != nil && inst.Network.Enabled && EffectiveBaseBandwidthMbps(inst.BandwidthIn, inst.BandwidthOut) > 0 {
+				plan.applyNet, plan.netLimit, plan.netUntil = true, p.AppliedLimit, p.Until
+			} else {
+				plan.restoreNet = true
+			}
+		}
+		if p := ist.Disk.PendingIntent; p != nil && inst.Type == "qemu" && m.rules.DiskManaged &&
+			(now >= ist.Disk.NextRetryAt || (p.Action == "APPLY" && now >= p.Until)) {
+			plan.disk = p
+			if p.Action == "APPLY" {
+				if p.Until <= now || !diskEnabled(inst) {
+					plan.disk = &PendingIntent{Action: "RESTORE", CreatedAt: now, Reason: "硬盘限速已到期或规则已关闭"}
 				} else {
-					plan.restoreCPU = true
-					plan.cpuReason = intent.Reason
-					plan.cpuCmdID = intent.CommandID
+					p.AppliedLimit = intPtr(inst.Disk.Limit)
 				}
 			}
 		}
-
-		if intent := ist.Network.PendingIntent; intent != nil {
-			matched := false
-			if err == nil {
-				if rawNet0, ok := cfg.Raw["net0"]; ok {
-					curRate, hasRate := ExtractNICRate(rawNet0)
-					if intent.TargetNetRate == nil || *intent.TargetNetRate <= 0 {
-						matched = !hasRate
-					} else if hasRate && math.Abs(curRate-*intent.TargetNetRate) < 1e-6 {
-						matched = true
-					}
-				}
-			}
-			if matched {
-				ist.Network.PendingIntent = nil
-				if intent.Action == "APPLY" {
-					ist.Network.Status = StatusLimited
-					ist.Network.AppliedLimit = cloneIntPtr(intent.AppliedLimit)
-					ist.Network.TriggeredAt = intent.TriggeredAt
-					ist.Network.Until = intent.Until
-					ist.Network.Reason = intent.Reason
-					ist.Network.LastError = ""
-					m.enqueueEventLocked(PendingEvent{
-						EventKey:   fmt.Sprintf("trig-%d-%d-net-%d", m.state.Generation, inst.InstanceID, intent.TriggeredAt),
-						InstanceID: intPtr(inst.InstanceID),
-						VMID:       intPtr(inst.VMID),
-						Name:       inst.Name,
-						Kind:       "network",
-						Action:     "TRIGGERED",
-						LimitValue: cloneIntPtr(intent.AppliedLimit),
-						Reason:     intent.Reason,
-						OccurredAt: nowMs,
-					})
-				} else {
-					ist.Network.Status = StatusNormal
-					ist.Network.AppliedLimit = nil
-					ist.Network.TriggeredAt = 0
-					ist.Network.Until = 0
-					ist.Network.Reason = intent.Reason
-					ist.Network.LastError = ""
-					act := "RECOVERED"
-					if intent.Action == "RELEASE" {
-						act = "RELEASED"
-					}
-					m.enqueueEventLocked(PendingEvent{
-						EventKey:   fmt.Sprintf("%s-%d-%d-net-%d", strings.ToLower(act), m.state.Generation, inst.InstanceID, intent.CreatedAt),
-						InstanceID: intPtr(inst.InstanceID),
-						VMID:       intPtr(inst.VMID),
-						Name:       inst.Name,
-						Kind:       "network",
-						Action:     act,
-						Reason:     intent.Reason,
-						OccurredAt: nowMs,
-					})
-				}
-				ist.Dirty = true
-			} else {
-				if intent.Action == "APPLY" {
-					plan.applyNet = true
-					plan.netLimit = cloneIntPtr(intent.AppliedLimit)
-					plan.netUntil = intent.Until
-					plan.netReason = intent.Reason
-				} else {
-					plan.restoreNet = true
-					plan.netReason = intent.Reason
-					plan.netCmdID = intent.CommandID
-				}
-			}
-		}
-
-		if plan.applyCPU || plan.restoreCPU || plan.applyNet || plan.restoreNet {
+		if plan.applyCPU || plan.restoreCPU || plan.applyNet || plan.restoreNet || plan.disk != nil {
 			m.applyInstanceChangesLocked(ctx, inst, ist, plan)
+			m.signalFlush()
 		}
 	}
 }
@@ -1188,19 +1155,23 @@ func (m *Manager) restoreExpiredOnStartupLocked(ctx context.Context) {
 	}
 	for id, ist := range m.state.Instances {
 		inst, ok := byID[id]
-		if !ok {
+		if !ok || ist.VMID != inst.VMID || ist.Type != inst.Type || ist.Name != inst.Name {
 			continue
 		}
 		var plan changePlan
-		if (ist.CPU.AppliedLimit != nil || ist.CPU.Status == StatusRestoring) && (ist.CPU.Until <= nowMs || ist.CPU.Status == StatusRestoring) {
+		if ist.CPU.PendingIntent == nil && (ist.CPU.AppliedLimit != nil || ist.CPU.Status == StatusRestoring) && (ist.CPU.Until <= nowMs || ist.CPU.Status == StatusRestoring) {
 			plan.restoreCPU = true
 			plan.cpuReason = "Agent 重启后恢复已到期 CPU 限制"
 		}
-		if (ist.Network.AppliedLimit != nil || ist.Network.Status == StatusRestoring) && (ist.Network.Until <= nowMs || ist.Network.Status == StatusRestoring) {
+		if ist.Network.PendingIntent == nil && (ist.Network.AppliedLimit != nil || ist.Network.Status == StatusRestoring) && (ist.Network.Until <= nowMs || ist.Network.Status == StatusRestoring) {
 			plan.restoreNet = true
 			plan.netReason = "Agent 重启后恢复已到期网络限速"
 		}
-		if plan.restoreCPU || plan.restoreNet {
+		if m.rules.DiskManaged && inst.Type == "qemu" && ist.Disk.PendingIntent == nil &&
+			ist.Disk.AppliedLimit != nil && (ist.Disk.Until <= nowMs || !diskEnabled(inst) || ist.Disk.Status == StatusRestoring) {
+			plan.disk = &PendingIntent{Action: "RESTORE", Reason: "Agent 重启后恢复硬盘带宽", CreatedAt: nowMs}
+		}
+		if plan.restoreCPU || plan.restoreNet || plan.disk != nil {
 			m.applyInstanceChangesLocked(ctx, inst, ist, plan)
 		}
 	}
@@ -1227,12 +1198,12 @@ func (m *Manager) executeCommandsLocked(ctx context.Context, rules *NodeRules) {
 			continue
 		}
 		inst, ok := byID[cmd.InstanceID]
-		if !ok {
+		if !ok || cmd.VMID == nil || *cmd.VMID != inst.VMID || cmd.Name != inst.Name || cmd.Type != inst.Type {
 			m.recordCommandResultLocked(CommandResult{
 				ID:          cmd.ID,
 				InstanceID:  cmd.InstanceID,
 				Status:      "FAILED",
-				Error:       "实例不在当前节点规则列表中，拒绝执行",
+				Error:       "指令与当前节点实例身份不匹配，拒绝执行",
 				CompletedAt: nowMs,
 			})
 			continue
@@ -1260,12 +1231,19 @@ func (m *Manager) executeCommandsLocked(ctx context.Context, rules *NodeRules) {
 			plan.netReason = "管理员手动解除网络临时限速"
 			plan.netCmdID = cmd.ID
 		}
-		if !plan.restoreCPU && !plan.restoreNet {
+		if rules.DiskManaged && inst.Type == "qemu" && (cmd.Kind == "disk" || (cmd.Kind == "all" && (ist.Disk.AppliedLimit != nil || ist.Disk.PendingIntent != nil))) {
+			plan.disk = &PendingIntent{Action: "RELEASE", CommandID: cmd.ID, Reason: "管理员手动解除硬盘临时限速", CreatedAt: nowMs}
+		}
+		if !plan.restoreCPU && !plan.restoreNet && plan.disk == nil {
+			m.recordCommandResultLocked(CommandResult{ID: cmd.ID, InstanceID: cmd.InstanceID, Status: "FAILED", Error: "不支持此资源的解除指令", CompletedAt: nowMs})
 			continue
 		}
 		m.applyInstanceChangesLocked(ctx, inst, ist, plan)
 
 		var cmdErr string
+		if plan.disk != nil {
+			cmdErr = ist.Disk.LastError
+		}
 		if plan.restoreCPU && ist.CPU.LastError != "" {
 			cmdErr = ist.CPU.LastError
 		}
@@ -1338,7 +1316,7 @@ func (m *Manager) FlushReports(ctx context.Context, forceFull bool) error {
 		return nil
 	}
 	m.mu.Lock()
-	if m.state == nil || m.state.Generation <= 0 {
+	if m.state == nil || m.state.Generation <= 0 || m.corruptStore || (m.state.Mode == ModePanel && m.state.PendingAck == nil) {
 		m.mu.Unlock()
 		return nil
 	}
@@ -1373,7 +1351,7 @@ func (m *Manager) FlushReports(ctx context.Context, forceFull bool) error {
 	// 收集需要上报的实例（全量或脏项）
 	var ids []int
 	for id, ist := range m.state.Instances {
-		if full || ist.Dirty || ist.CPU.Status != StatusNormal || ist.Network.Status != StatusNormal {
+		if full || ist.Dirty || ist.CPU.Status != StatusNormal || ist.Network.Status != StatusNormal || (ist.Disk.Status != "" && ist.Disk.Status != StatusNormal) {
 			ids = append(ids, id)
 		}
 	}
@@ -1381,12 +1359,24 @@ func (m *Manager) FlushReports(ctx context.Context, forceFull bool) error {
 	instReports := make([]InstanceStateReport, 0, len(ids))
 	for _, id := range ids {
 		ist := m.state.Instances[id]
-		instReports = append(instReports, buildInstanceReport(ist, ruleVersion, seq))
+		rep := buildInstanceReport(ist, ruleVersion, seq)
+		if m.rules != nil && m.rules.DiskManaged && ist.DiskManaged && ist.Type == "qemu" {
+			rep.Disk = buildResourceReport(&ist.Disk)
+		}
+		instReports = append(instReports, rep)
 	}
 
 	events := make([]PendingEvent, len(m.state.PendingEvents))
 	copy(events, m.state.PendingEvents)
-	_ = m.store.SaveState(m.state)
+	if err := m.store.SaveState(m.state); err != nil {
+		m.needFullSync = true
+		m.mu.Unlock()
+		return fmt.Errorf("防护状态尚未持久化，暂缓上报：%w", err)
+	}
+	// 快照之后的采样可能再次改变状态，不能在 HTTP 返回后清除新变化。
+	for _, id := range ids {
+		m.state.Instances[id].Dirty = false
+	}
 	m.mu.Unlock()
 
 	// 分批上报，控制单次请求体大小
@@ -1434,6 +1424,9 @@ func (m *Manager) FlushReports(ctx context.Context, forceFull bool) error {
 		reqCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 		resp, err := m.panel.ReportState(reqCtx, rep)
 		cancel()
+		if err == nil && (resp == nil || (!resp.Stale && (!resp.Accepted || resp.Generation != gen))) {
+			err = errors.New("面板未确认防护状态或返回了错误代次")
+		}
 		if err != nil {
 			m.mu.Lock()
 			m.panelOffline = true
@@ -1451,8 +1444,9 @@ func (m *Manager) FlushReports(ctx context.Context, forceFull bool) error {
 	m.mu.Lock()
 	m.panelOffline = false
 	m.lastReportAt = m.clock.Now()
-	if staleResp != nil {
+	if staleResp != nil || m.state.Generation != gen {
 		// 面板代次已推进，尽快拉取最新规则
+		m.needFullSync = true
 		m.mu.Unlock()
 		_ = m.SyncRules(ctx)
 		return nil
@@ -1467,26 +1461,27 @@ func (m *Manager) FlushReports(ctx context.Context, forceFull bool) error {
 			m.state.HandledCommands[cr.ID] = existing
 		}
 	}
-	if len(events) > 0 && len(m.state.PendingEvents) >= len(events) {
-		m.state.PendingEvents = m.state.PendingEvents[len(events):]
-	}
-	for _, id := range ids {
-		if ist, ok := m.state.Instances[id]; ok {
-			ist.Dirty = false
+	if len(events) > 0 {
+		sent := make(map[string]bool, len(events))
+		for _, ev := range events {
+			sent[ev.EventKey] = true
 		}
+		remaining := m.state.PendingEvents[:0]
+		for _, ev := range m.state.PendingEvents {
+			if !sent[ev.EventKey] {
+				remaining = append(remaining, ev)
+			}
+		}
+		m.state.PendingEvents = remaining
 	}
-	_ = m.store.SaveState(m.state)
+	err := m.store.SaveState(m.state)
 	m.mu.Unlock()
-	return nil
+	return err
 }
 
 func buildInstanceReport(ist *InstanceState, ruleVersion, seq int64) InstanceStateReport {
 	var sampledAt *int64
-	if ist.CPU.SampledAt > 0 || ist.Network.SampledAt > 0 {
-		s := ist.CPU.SampledAt
-		if ist.Network.SampledAt > s {
-			s = ist.Network.SampledAt
-		}
+	if s := max(ist.CPU.SampledAt, ist.Network.SampledAt, ist.Disk.SampledAt); s > 0 {
 		sampledAt = int64Ptr(s)
 	}
 	return InstanceStateReport{
@@ -1507,13 +1502,18 @@ func buildResourceReport(rs *ResourceState) *ResourceStateReport {
 		status = StatusNormal
 	}
 	rep := &ResourceStateReport{
-		Status:       status,
-		UsagePercent: cloneFloatPtr(rs.UsagePercent),
-		CurrentMbps:  cloneFloatPtr(rs.CurrentMbps),
-		AppliedLimit: cloneIntPtr(rs.AppliedLimit),
-		NormalLimit:  cloneIntPtr(rs.NormalLimit),
-		Reason:       rs.Reason,
-		LastError:    rs.LastError,
+		DiskRates:      rs.DiskRates,
+		Status:         status,
+		UsagePercent:   cloneFloatPtr(rs.UsagePercent),
+		CurrentMbps:    cloneFloatPtr(rs.CurrentMbps),
+		AppliedLimit:   cloneIntPtr(rs.AppliedLimit),
+		EffectiveLimit: cloneFloatPtr(rs.EffectiveLimit),
+		NormalLimit:    cloneIntPtr(rs.NormalLimit),
+		Reason:         rs.Reason,
+		LastError:      rs.LastError,
+	}
+	if rs.SampledAt > 0 {
+		rep.SampledAt = int64Ptr(rs.SampledAt)
 	}
 	if rs.ObservingSince > 0 {
 		rep.ObservingSince = int64Ptr(rs.ObservingSince)

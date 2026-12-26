@@ -1,10 +1,58 @@
 package protection
 
 import (
+	"context"
 	"math"
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/paledove/agent/internal/pve"
 )
+
+func TestClusterCPUUsesPvestatdForBothGuestTypes(t *testing.T) {
+	client := pve.New()
+	calls := 0
+	client.RunSeparate = func(ctx context.Context, name string, args ...string) ([]byte, string, error) {
+		calls++
+		if name != "pvesh" || strings.Join(args, " ") != "get /cluster/resources --type vm --output-format json" {
+			t.Fatalf("unexpected CPU query %s %v", name, args)
+		}
+		return []byte(`[
+			{"node":"pve","vmid":"101","type":"qemu","cpu":"0.45","maxcpu":4,"uptime":100,"status":"running"},
+			{"node":"peer","vmid":101,"type":"qemu","cpu":0,"maxcpu":4,"uptime":100,"status":"running"},
+			{"node":"pve","vmid":102,"type":"lxc","cpu":0.8,"maxcpu":"2","uptime":"50","status":"running"},
+			{"node":"pve","vmid":103,"type":"qemu","maxcpu":1,"uptime":5,"status":"running"}
+		]`), "", nil
+	}
+	col := NewPVECollector(client, nil)
+	col.localNode = "pve"
+	rule := &Rule{Enabled: true, Threshold: 90, DurationMinutes: 1, Limit: 20, RecoveryMinutes: 5}
+	rules := &NodeRules{PVENode: "pve", Instances: []InstanceRule{
+		{VMID: 101, Type: "qemu", Cores: 4, CPUAllowance: intPtr(50), CPU: rule},
+		{VMID: 102, Type: "lxc", Cores: 2, CPU: rule},
+		{VMID: 103, Type: "qemu", Cores: 1, CPU: rule},
+	}}
+	samples, err := col.Collect(context.Background(), rules)
+	vm, ct := samples[GuestKey{"qemu", 101}], samples[GuestKey{"lxc", 102}]
+	if err != nil || calls != 1 || !vm.CPUValid || vm.CPURatio != 0.45 || !ct.CPUValid || ct.CPUs != 2 || samples[GuestKey{"qemu", 103}].CPUValid {
+		t.Fatalf("bad cluster samples: %v %v", samples, err)
+	}
+	var st ResourceState
+	clk := newFakeClock()
+	for i := 0; i < 8; i++ {
+		if EvaluateCPU(&rules.Instances[0], &st, vm, true, clk.Now(), clk.Mono(), 45*time.Second).NeedApply {
+			t.Fatal("a frozen pvestatd snapshot must never trigger")
+		}
+		if i == 0 && (st.Status != StatusObserving || *st.UsagePercent != 90) {
+			t.Fatalf("expected 90 percent of available quota, got %+v", st)
+		}
+		clk.Advance(10 * time.Second)
+	}
+	if st.Status != StatusNormal || st.UsagePercent != nil {
+		t.Fatalf("stale CPU observation: %+v", st)
+	}
+}
 
 func TestComputeCPULimitAndFormat(t *testing.T) {
 	cases := []struct {

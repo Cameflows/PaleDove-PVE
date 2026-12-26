@@ -114,7 +114,7 @@ pub async fn collect_node(state: &AppState, node: &NodeRow) -> Result<(), AppErr
             db_params![node.id],
         )
         .await?;
-    let disk_io = rows.iter().any(|row| row.json("resourceProtection")["disk"]["enabled"] == true);
+    let disk_io = !node.agent_manages_disk() && rows.iter().any(|row| row.json("resourceProtection")["disk"]["enabled"] == true);
     let native = node.traffic_source == "pve";
     let remote = pve.list_metrics(disk_io || native).await?;
     let mut paused = Vec::new();

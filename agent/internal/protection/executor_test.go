@@ -78,6 +78,7 @@ func TestExecutorIdentityCheckDigestRetryUPIDAndNoOp(t *testing.T) {
 	}
 
 	exec := NewPVEExecutor(pveClient)
+	exec.localNode = "pve"
 	exec.taskPollInterval = 5 * time.Millisecond
 
 	// 合并一次提交 CPU=0.8 与 网络 rate=1.25
@@ -142,6 +143,15 @@ func TestExecutorIdentityCheckDigestRetryUPIDAndNoOp(t *testing.T) {
 		t.Fatalf("expected ErrInstanceLocked, got %v", err)
 	}
 	delete(cfg, "lock")
+	delete(cfg, "digest")
+	if err := exec.Apply(context.Background(), ApplyRequest{
+		PVENode: "pve", GuestType: "qemu", VMID: 101, InstanceID: 42, InstanceName: "pd-vm42", SetCPULimit: float64Ptr(0),
+	}); err == nil || setCalls != prevCalls {
+		t.Fatal("missing digest must block writes")
+	}
+	if _, err := exec.ReadConfig(context.Background(), "other", "qemu", 101); !errors.Is(err, ErrOwnershipMismatch) {
+		t.Fatalf("remote node must be rejected before pvesh: %v", err)
+	}
 	cfg["template"] = 1
 	if err := exec.Apply(context.Background(), ApplyRequest{
 		PVENode: "pve", GuestType: "qemu", VMID: 101, InstanceID: 42, InstanceName: "pd-vm42", SetCPULimit: float64Ptr(0),
@@ -164,6 +174,7 @@ func TestExecutorLXCAndFailedUPID(t *testing.T) {
 		return nil, "unexpected", errors.New("unexpected")
 	}
 	exec := NewPVEExecutor(pveClient)
+	exec.localNode = "pve"
 	exec.taskPollInterval = 5 * time.Millisecond
 	err := exec.Apply(context.Background(), ApplyRequest{
 		PVENode: "pve", GuestType: "lxc", VMID: 202, InstanceID: 88, InstanceName: "pd-ct88",

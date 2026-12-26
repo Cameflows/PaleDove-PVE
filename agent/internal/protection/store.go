@@ -51,8 +51,8 @@ func (s *FileStore) LoadRules() (*NodeRules, error) {
 	if err := json.Unmarshal(data, &rules); err != nil {
 		return nil, fmt.Errorf("%w (rules.json): %v", ErrCorruptStore, err)
 	}
-	if rules.NodeID <= 0 || rules.Generation <= 0 {
-		return nil, fmt.Errorf("%w (rules.json): invalid nodeId or generation", ErrCorruptStore)
+	if rules.NodeID <= 0 || rules.Generation <= 0 || rules.PanelID == "" || rules.Version <= 0 || !isValidWireMode(rules.Mode) {
+		return nil, fmt.Errorf("%w (rules.json): invalid identity or version", ErrCorruptStore)
 	}
 	s.lastRulesHash = sha256.Sum256(data)
 	s.hasRulesHash = true
@@ -98,6 +98,11 @@ func (s *FileStore) LoadState() (*PersistentState, error) {
 	if st.Instances == nil {
 		st.Instances = map[int]*InstanceState{}
 	}
+	for id, inst := range st.Instances {
+		if inst == nil || inst.InstanceID != id {
+			return nil, fmt.Errorf("%w (state.json): invalid instance %d", ErrCorruptStore, id)
+		}
+	}
 	if st.HandledCommands == nil {
 		st.HandledCommands = map[string]CommandResult{}
 	}
@@ -133,7 +138,9 @@ func (s *FileStore) atomicWrite(target string, data []byte) error {
 		return err
 	}
 	if runtime.GOOS != "windows" {
-		_ = os.Chmod(s.dir, 0o700)
+		if err := os.Chmod(s.dir, 0o700); err != nil {
+			return err
+		}
 	}
 	tmp, err := os.CreateTemp(s.dir, ".tmp-*")
 	if err != nil {
@@ -167,12 +174,13 @@ func (s *FileStore) atomicWrite(target string, data []byte) error {
 		return err
 	}
 	cleanup = false
-	// Best-effort directory sync on Unix filesystems.
 	if runtime.GOOS != "windows" {
-		if dirFile, err := os.Open(s.dir); err == nil {
-			_ = dirFile.Sync()
-			_ = dirFile.Close()
+		dirFile, err := os.Open(s.dir)
+		if err != nil {
+			return err
 		}
+		defer dirFile.Close()
+		return dirFile.Sync()
 	}
 	return nil
 }

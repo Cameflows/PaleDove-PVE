@@ -112,6 +112,10 @@ func (c *Collector) read(ctx context.Context) (nftState, bool, error) {
 }
 
 func (c *Collector) collectDevices(ctx context.Context, devices []device, excluded []string) ([]Sample, error) {
+	return c.syncDevices(ctx, devices, excluded, false)
+}
+
+func (c *Collector) syncDevices(ctx context.Context, devices []device, excluded []string, protection bool) ([]Sample, error) {
 	v4, v6, err := exclusionPrefixes(excluded)
 	if err != nil {
 		return nil, err
@@ -144,6 +148,12 @@ func (c *Collector) collectDevices(ctx context.Context, devices []device, exclud
 	}{{"internal4", "ipv4_addr", v4}, {"internal6", "ipv6_addr", v6}}
 	for _, set := range sets {
 		current, present := state.elements(set.name)
+		if protection && present {
+			if len(current) <= 2 {
+				return nil, fmt.Errorf("公网计费排除集合 %s 未就绪", set.name)
+			}
+			continue
+		}
 		last, synced := c.synced[set.name]
 		if present && synced && slices.Equal(last.prefixes, set.values) && bytes.Equal(last.elements, current) {
 			continue
@@ -161,6 +171,10 @@ func (c *Collector) collectDevices(ctx context.Context, devices []device, exclud
 		_, rxExists := counters[d.id+"_rx"]
 		_, txExists := counters[d.id+"_tx"]
 		if rxExists != txExists {
+			if protection {
+				// 仅计费循环可以重建缺失单侧的计数器。
+				continue
+			}
 			// 上报共用一个代次，单侧计数器丢失时两侧一同重建，避免另一侧的历史累计重复入账。
 			for _, suffix := range []string{"rx", "tx"} {
 				name := d.id + "_" + suffix
@@ -202,12 +216,12 @@ func (c *Collector) collectDevices(ctx context.Context, devices []device, exclud
 		}
 	}
 	for name := range chains {
-		if !wanted[name] {
+		if !protection && !wanted[name] {
 			fmt.Fprintf(&script, "flush chain netdev %s %s\ndelete chain netdev %s %s\n", table, name, table, name)
 		}
 	}
 	for name := range counters {
-		if !wanted[name] {
+		if !protection && !wanted[name] {
 			fmt.Fprintf(&script, "delete counter netdev %s %s\n", table, name)
 		}
 	}
@@ -231,7 +245,9 @@ func (c *Collector) collectDevices(ctx context.Context, devices []device, exclud
 			}
 			next[set.name] = syncedSet{set.values, elements}
 		}
-		c.synced = next
+		if !protection {
+			c.synced = next
+		}
 		counters = map[string]nftCounter{}
 		for _, row := range state.Nftables {
 			if row.Counter != nil {
@@ -244,6 +260,9 @@ func (c *Collector) collectDevices(ctx context.Context, devices []device, exclud
 		rx, rxOK := counters[d.id+"_rx"]
 		tx, txOK := counters[d.id+"_tx"]
 		if !rxOK || !txOK || rx.Comment == "" || tx.Comment == "" {
+			if protection {
+				continue
+			}
 			return nil, fmt.Errorf("公网计数器未就绪")
 		}
 		if byName[d.name] == nil {

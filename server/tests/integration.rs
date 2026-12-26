@@ -2272,8 +2272,16 @@ async fn agent_local_resource_protection_handover_isolation_and_baseline_compat(
         "cores": 8,
         "load": [0.5, 0.4, 0.3],
         "uptime": 3600.0,
+        "pve": {"available":true,"node":"pve"},
         "capabilities": ["heartbeat", "signed-requests", "resource-protection-v1"]
     });
+    let mut wrong_host = hb_body.clone();
+    wrong_host["pve"]["node"] = json!("other");
+    let (_, _, rejected) = h
+        .signed_agent_req(Method::POST, "/api/agent/nodes/report", node_id, &secret, Some(wrong_host))
+        .await;
+    assert_eq!(rejected["protection"]["mode"], "panel", "{rejected}");
+    assert_eq!(rejected["protection"]["generation"], 1);
     let (hb_st, hb_ok, hb_resp) = h
         .signed_agent_req(Method::POST, "/api/agent/nodes/report", node_id, &secret, Some(hb_body.clone()))
         .await;
@@ -2294,6 +2302,7 @@ async fn agent_local_resource_protection_handover_isolation_and_baseline_compat(
     assert_eq!(r_st, StatusCode::OK, "{rules_resp}");
     assert!(r_ok, "rules response must be HMAC-signed");
     assert_eq!(rules_resp["mode"], "takeover");
+    assert_eq!(rules_resp["diskManaged"], false);
     assert_eq!(rules_resp["generation"], 2);
     let rule_ver = rules_resp["version"].as_i64().unwrap();
     let inst_rule = rules_resp["instances"]
@@ -2351,7 +2360,8 @@ async fn agent_local_resource_protection_handover_isolation_and_baseline_compat(
             "ruleVersion": rule_ver,
             "seq": 10,
             "sampledAt": Utc::now().timestamp_millis(),
-            "cpu": {"status": "LIMITED", "usagePercent": 93.5, "appliedLimit": 20, "normalLimit": 50, "triggeredAt": Utc::now().timestamp_millis(), "until": until_ms, "reason": "sustained CPU"},
+            "cpu": {"status": "LIMITED", "usagePercent": 93.5, "appliedLimit": 20, "effectiveLimit": 0.8, "normalLimit": 50, "triggeredAt": Utc::now().timestamp_millis(), "until": until_ms, "reason": "sustained CPU"},
+            "disk": {"status":"NORMAL"},
             "network": {"status": "LIMITED", "usagePercent": 96.0, "currentMbps": 96.0, "appliedLimit": 10, "normalLimit": 100, "triggeredAt": Utc::now().timestamp_millis(), "until": until_ms, "reason": "sustained net"}
         }],
         "events": [{
@@ -2405,8 +2415,43 @@ async fn agent_local_resource_protection_handover_isolation_and_baseline_compat(
     assert_eq!(resp_old["ignoredInstances"], 1);
     let inst_still = find_instance_by_id(&h.state.db, inst_id).await.unwrap().unwrap();
     assert_eq!(inst_still.protection_state.cpu.as_ref().unwrap().limit, 20);
+    let (_, _, resumed) = h
+        .signed_agent_req(Method::GET, "/api/agent/nodes/protection", node_id, &secret, None)
+        .await;
+    assert_eq!(resumed["lastSeq"], 10);
+    for (vmid, seq) in [(999_999, 11), (inst.vmid.unwrap(), 10)] {
+        let (_, _, invalid) = h
+            .signed_agent_req(Method::POST, "/api/agent/nodes/protection-state", node_id, &secret,
+                Some(json!({
+                    "generation": 2, "ruleVersion": rule_ver, "seq": seq,
+                    "commandResults": [{"id":"expired", "instanceId":inst_id, "status":"FAILED"}],
+                    "instances": [{"instanceId":inst_id, "vmid":vmid, "name":inst.name,
+                                   "cpu":{"status":"NORMAL"}}]
+                }))).await;
+        assert_eq!(invalid["ignoredInstances"], 1, "{invalid}");
+    }
+    assert!(find_instance_by_id(&h.state.db, inst_id).await.unwrap().unwrap().protection_state.cpu.is_some());
 
-    // 8. 管理员仅修改内存（不涉及 CPU/网络）-> APPLY_LIMITS 不得覆盖 Agent 的 cpulimit=0.8 与 net0 rate=1.25！
+    // 原有 Agent 在线升级。单独交接硬盘，保留当前限制及 CPU/网络代次。
+    let mut hb_body = hb_body;
+    hb_body["capabilities"].as_array_mut().unwrap().push(json!("disk-protection-v1"));
+    let (_, _, hb_disk) = h.signed_agent_req(Method::POST, "/api/agent/nodes/report", node_id, &secret, Some(hb_body.clone())).await;
+    assert_eq!(hb_disk["protection"]["generation"], 2);
+    let (_, _, disk_rules) = h.signed_agent_req(Method::GET, "/api/agent/nodes/protection", node_id, &secret, None).await;
+    assert_eq!(disk_rules["diskManaged"], true, "{disk_rules}");
+    let disk_rule = disk_rules["instances"].as_array().unwrap().iter().find(|v| v["instanceId"] == inst_id).unwrap();
+    assert_eq!(disk_rule["diskRead"], 50);
+    assert_eq!(disk_rule["diskWrite"], 50);
+    assert_eq!(disk_rule["disk"]["threshold"], 90);
+    assert_eq!(disk_rule["initialCaps"]["disk"]["limit"], 5);
+    let node_agent = find_node_by_id(&h.state.db, node_id).await.unwrap().unwrap();
+    assert!(node_agent.agent_manages_disk());
+    let root = paledove_server::pve::types::detect_qemu_root_key(&cur_cfg);
+    let raw = cur_cfg[&root].as_str().unwrap().replace("mbps_rd=50","mbps_rd=3").replace("mbps_wr=50","mbps_wr=3");
+    assert!(raw.contains("mbps_rd=3"), "{raw}");
+    pve.update_config(&rf, [(root.clone(),json!(raw))].into(), &[]).await.unwrap();
+
+    // 8. 面板尚未收到新的临时限额时，其他资源修改不能覆盖 PVE 当前值。
     let (p_st, _, p_body) = h
         .req_json(
             Method::PATCH,
@@ -2420,6 +2465,7 @@ async fn agent_local_resource_protection_handover_isolation_and_baseline_compat(
     h.drain_tasks().await;
     let cfg_mem = pve.get_instance(&rf).await.unwrap().config;
     assert_eq!(cfg_mem["memory"], 2048);
+    assert_eq!(cfg_mem[&root], raw);
     assert_eq!(cfg_mem["cpulimit"].as_f64(), Some(0.8), "memory edit must not lift Agent CPU cap");
     assert!(cfg_mem["net0"].as_str().unwrap().contains("rate=1.25"), "memory edit must not lift Agent network cap");
 
@@ -2435,6 +2481,7 @@ async fn agent_local_resource_protection_handover_isolation_and_baseline_compat(
     repair_network(&h.state, &inst_fresh, &node_agent, None, pve.as_ref(), false).await.unwrap();
     let cfg_ops = pve.get_instance(&rf).await.unwrap().config;
     assert_eq!(cfg_ops["cpulimit"].as_f64(), Some(0.8), "sync_baseline must preserve Agent cpulimit");
+    assert_eq!(cfg_ops[&root], raw);
     assert!(cfg_ops["net0"].as_str().unwrap().contains("rate=1.25"), "repair_network must preserve Agent rate");
 
     // 10. Agent 离线期间：面板绝不自动切回 panel 模式，普通切回返回 409，实例详情标注 stale=true
@@ -2442,6 +2489,8 @@ async fn agent_local_resource_protection_handover_isolation_and_baseline_compat(
     collect_node(&h.state, &node_agent).await.unwrap();
     let node_offline = find_node_by_id(&h.state.db, node_id).await.unwrap().unwrap();
     assert_eq!(node_offline.protection_mode, "agent");
+    assert!(node_offline.agent_manages_disk());
+    assert_eq!(pve.get_instance(&rf).await.unwrap().config[&root], raw);
     let (sw_off_st, _, _) = h
         .req_json(
             Method::PUT,
@@ -2458,6 +2507,25 @@ async fn agent_local_resource_protection_handover_isolation_and_baseline_compat(
     assert_eq!(det_st, StatusCode::OK, "{det_body}");
     assert_eq!(det_body["stale"], true);
     assert_eq!(det_body["agentOnline"], false);
+    assert_eq!(det_body["cpu"]["effectiveLimit"], 0.8);
+    assert_eq!(det_body["disk"]["source"], "agent");
+    assert_eq!(det_body["diskAgentMissing"], false);
+
+    // 降级的在线 Agent 不能触发静默回退，也不能接收硬盘解除命令。
+    let mut old_heartbeat = hb_body.clone();
+    old_heartbeat["capabilities"] = json!(["heartbeat", "signed-requests", "resource-protection-v1"]);
+    let (st, _, _) = h.signed_agent_req(Method::POST, "/api/agent/nodes/report", node_id, &secret, Some(old_heartbeat)).await;
+    assert_eq!(st, StatusCode::OK);
+    let (_, _, downgraded) = h.req_json(
+        Method::GET, &format!("/api/admin/instances/{inst_id}/protection"), Some(&admin), None, None,
+    ).await;
+    assert_eq!(downgraded["diskAgentMissing"], true, "{downgraded}");
+    assert_eq!(downgraded["disk"]["source"], "agent");
+    let (blocked_disk, _, _) = h.req_json(
+        Method::POST, &format!("/api/admin/instances/{inst_id}/protection/release"),
+        Some(&admin), None, Some(json!({"kind":"disk"})),
+    ).await;
+    assert_eq!(blocked_disk, StatusCode::CONFLICT);
 
     // 11. Agent 恢复在线 -> 管理员手动解除 CPU 临时限制：必须走签名指令并等待 Agent 确认！
     let _ = h.signed_agent_req(Method::POST, "/api/agent/nodes/report", node_id, &secret, Some(hb_body.clone())).await;
@@ -2474,6 +2542,11 @@ async fn agent_local_resource_protection_handover_isolation_and_baseline_compat(
     assert_eq!(rel_body["status"], "PENDING");
     assert_eq!(rel_body["via"], "agent");
     let cmd_id = rel_body["commandId"].as_str().unwrap().to_string();
+    let (blocked, _, _) = h.req_json(
+        Method::PUT, &format!("/api/admin/nodes/{node_id}/protection/mode"),
+        Some(&admin), None, Some(json!({"mode":"panel","force":false})),
+    ).await;
+    assert_eq!(blocked, StatusCode::CONFLICT, "pending commands must be acknowledged before release");
     // 未收到 Agent 确认前，数据库中的 cpu cap 不得被假装解除！
     assert!(find_instance_by_id(&h.state.db, inst_id).await.unwrap().unwrap().protection_state.cpu.is_some());
 
@@ -2503,6 +2576,30 @@ async fn agent_local_resource_protection_handover_isolation_and_baseline_compat(
     assert_eq!(ack_resp["completedCommands"], 1);
     assert!(find_instance_by_id(&h.state.db, inst_id).await.unwrap().unwrap().protection_state.cpu.is_none());
 
+    let (_, _, disk_report) = h.signed_agent_req(Method::POST, "/api/agent/nodes/protection-state", node_id, &secret, Some(json!({
+        "generation":2,"seq":12,"ruleVersion":rules_cmd["version"],
+        "instances":[{"instanceId":inst_id,"name":inst.name,"vmid":inst.vmid,
+            "disk":{"status":"LIMITED","appliedLimit":3,"usagePercent":96,"diskRates":[48,25],"until":until_ms}}],
+        "events":[{"instanceId":inst_id,"name":inst.name,"vmid":inst.vmid,"eventKey":"disk-1","kind":"disk","action":"TRIGGERED"}]
+    }))).await;
+    assert_eq!(disk_report["recordedEvents"], 1, "{disk_report}");
+    let (_, _, release_disk) = h.req_json(Method::POST, &format!("/api/admin/instances/{inst_id}/protection/release"),
+        Some(&admin), None, Some(json!({"kind":"disk"}))).await;
+    assert_eq!(release_disk["status"], "PENDING", "{release_disk}");
+    let (_, _, detail) = h.req_json(Method::GET, &format!("/api/admin/instances/{inst_id}/protection"), Some(&admin), None, None).await;
+    assert_eq!(detail["disk"]["appliedLimit"], 3);
+    assert_eq!(detail["disk"]["diskRates"][0], 48.0);
+    assert_eq!(detail["disk"]["pendingRelease"], true);
+    let (_, _, cmd) = h.signed_agent_req(Method::GET, "/api/agent/nodes/protection", node_id, &secret, None).await;
+    assert_eq!(cmd["commands"][0]["kind"], "disk");
+    let (_, _, restored) = h.signed_agent_req(Method::POST,"/api/agent/nodes/protection-state",node_id,&secret,Some(json!({
+        "generation":2,"seq":13,"ruleVersion":cmd["version"],
+        "instances":[{"instanceId":inst_id,"name":inst.name,"vmid":inst.vmid,"disk":{"status":"NORMAL"}}],
+        "commandResults":[{"id":release_disk["commandId"],"instanceId":inst_id,"status":"SUCCEEDED"}]
+    }))).await;
+    assert_eq!(restored["completedCommands"],1);
+    assert!(find_instance_by_id(&h.state.db, inst_id).await.unwrap().unwrap().protection_state.disk.is_none());
+
     // 12. 优雅释放执行权回面板兼容模式（TO_PANEL -> Agent RELEASE ack -> panel）
     let (sw_st, _, sw_body) = h
         .req_json(
@@ -2530,6 +2627,19 @@ async fn agent_local_resource_protection_handover_isolation_and_baseline_compat(
     assert_eq!(stale_gen["stale"], true);
     assert_eq!(stale_gen["accepted"], false);
 
+    let (_, _, release_rules) = h
+        .signed_agent_req(Method::GET, "/api/agent/nodes/protection", node_id, &secret, None)
+        .await;
+    let release_version = release_rules["version"].as_i64().unwrap();
+    let (_, _, wrong_ver) = h
+        .signed_agent_req(Method::POST, "/api/agent/nodes/protection-state", node_id, &secret,
+            Some(json!({
+                "generation":3, "seq":12, "ruleVersion":release_version - 1,
+                "handoverAck":{"action":"RELEASE", "generation":3, "ruleVersion":release_version - 1}
+            }))).await;
+    assert_eq!(wrong_ver["stale"], true, "{wrong_ver}");
+    assert_eq!(find_node_by_id(&h.state.db, node_id).await.unwrap().unwrap().protection_handover, "TO_PANEL");
+
     // Agent 确认 RELEASE (generation=3)
     let (_, _, rel_ack) = h
         .signed_agent_req(
@@ -2539,8 +2649,9 @@ async fn agent_local_resource_protection_handover_isolation_and_baseline_compat(
             &secret,
             Some(json!({
                 "generation": 3,
+                "ruleVersion": release_version,
                 "seq": 12,
-                "handoverAck": {"action": "RELEASE", "generation": 3, "ruleVersion": 1}
+                "handoverAck": {"action": "RELEASE", "generation": 3, "ruleVersion": release_version}
             })),
         )
         .await;
@@ -2549,6 +2660,15 @@ async fn agent_local_resource_protection_handover_isolation_and_baseline_compat(
     assert_eq!(final_node.protection_mode, "panel");
     assert_eq!(final_node.protection_handover, "NONE");
     assert_eq!(final_node.protection_generation, 3);
+    assert!(!final_node.agent_manages_disk());
+    let (_, _, after_release) = h
+        .signed_agent_req(Method::POST, "/api/agent/nodes/protection-state", node_id, &secret,
+            Some(json!({
+                "generation":3, "seq":13, "ruleVersion":release_version,
+                "instances":[{"instanceId":inst_id, "vmid":inst.vmid, "name":inst.name, "network":{"status":"NORMAL"}}]
+            }))).await;
+    assert_eq!(after_release["accepted"], false, "{after_release}");
+    assert!(find_instance_by_id(&h.state.db, inst_id).await.unwrap().unwrap().protection_state.network.is_some());
 
     // 切回 panel 后再次收到带 resource-protection-v1 的心跳，不得违背管理员意愿自动重新接管！
     let (_, _, hb_after) = h

@@ -10,13 +10,14 @@
 - KSM 内存合并（能力 `ksm-v1`）在节点详情的「宿主机状态」中设置。默认由宿主机管理。选择开启或停止扫描后，Agent 在收到签名有效的心跳回复时将 `/sys/kernel/mm/ksm/run` 调整为 1 或 0。停止扫描会保留已合并的内存页，切回宿主机管理会停止写入并保留当前值。如果已有 ksmtuned 管理扫描策略，建议保持宿主机管理模式。页面按 `pages_sharing × 系统页大小` 估算节省的内存，不扣除 KSM 自身开销。
 - 宿主机侧实例流量（0.8.3 起，能力 `public-traffic-v1`）：每次心跳读取受管实例 eth0 / eth1 对应 `veth<vmid>i*` / `tap<vmid>i*` 的公网计数，排除内网通信，无需打开实例页面，也不依赖虚拟机内的 Guest Agent。
   面板会将节点上各 VPC 的完整网段加入排除列表。VPC 专用的 eth2 / net2 不计入日用量或月额度。当公网计数不可用时，挂载 VPC 的实例会暂停公网带宽超标判定，已有临时限速仍会按时恢复。
-- 宿主机本地资源滥用防护（能力 `resource-protection-v1`）：在独立于面板心跳的后台 goroutine 中运行，本地持久化最后一次经 HMAC 签名校验的规则与状态至 `/var/lib/paledove/protection/`（目录 `0700`、文件 `0600`），按节点批量通过 `pvesh`（及 `agent` 模式下复用的公网 nftables 计数器）采样，使用 PVE 原生 `cpulimit` 与公网网卡 `rate` 自主执行 CPU / 网络限制与到期自动恢复。面板离线期间继续正常运行，Agent 重启不丢失未到期限制并立即恢复已到期限制。详见[资源滥用防护指南](../docs/RESOURCE_PROTECTION.md)。
+- 宿主机本地资源滥用防护（`resource-protection-v1`、`disk-protection-v1`）。Agent 在独立于心跳的后台 goroutine 中运行，保存最后一次经 HMAC 校验的规则与状态至 `/var/lib/paledove/protection/`（目录 `0700`、文件 `0600`）。按节点批量采样，通过 PVE 原生 `cpulimit`、公网网卡 `rate`、KVM 磁盘 `mbps_rd` 和 `mbps_wr` 执行临时限制。重启后保留未到期限制并尝试恢复已到期限制。详见[资源滥用防护指南](../docs/RESOURCE_PROTECTION.md)。
+- 启用硬盘防护前先升级面板并完成数据库迁移，再更新宿主机 Agent。Agent 从 PVE 的 `diskread` 和 `diskwrite` 计算整机读写带宽，按已配置的读写上限分别计算占比，取较高值判断持续超限。无需在虚拟机内安装软件。
 - 宿主机命令执行（0.8.0 起，能力 `guest-exec`）：LXC 容器通过 `pct exec` 执行，KVM 虚拟机在 QEMU Guest Agent 离线时通过 SSH 备用通道执行；均在校验 `/etc/pve/local` 中的 `paledove-id` 后才运行。
 - 智能分流依赖修复（0.8.1 起）：安装脚本补齐 `ip`、`iptables`、`wg`；已有宿主机首次启用出口时，Agent 检查并通过系统包管理器补装缺少的依赖。WireGuard 只安装 `wireguard-tools`，不替换内核或使用 `wg-quick` 修改宿主机默认路由。失败配置每分钟重试，包安装失败后 5 分钟内不重复安装；手动补装依赖会在下一轮重试中识别。
 
 ## 从旧版 CPU 限制迁移
 
-KVM 和 LXC 的配额与权重统一由面板通过 PVE `cpulimit`、`cpuunits` 管理。新版 Agent 不再移动 QEMU 进程或写入 systemd CPU 属性。
+KVM 和 LXC 的基础配额与权重由面板通过 PVE `cpulimit`、`cpuunits` 管理。Agent 接管防护后从 `/cluster/resources --type vm` 读取常驻 `pvestatd` 的 CPU 样本，CPU 临时限制只修改 `cpulimit`。面板断开时，已同步规则的 Agent 继续执行。若 Agent 服务停止，PVE 会保留已生效的限制，自动恢复也会暂停。
 
 先升级面板，等待旧 Agent 成功拉取一次已签名的空限制列表（旧版约每 30 秒同步），再替换 Agent。旧版创建的 `paledove-vm-<VMID>.scope` 即便已解除限额，进程也可能仍留在原分组。对受影响的虚拟机，在维护窗口通过 PVE 完全关机，核对并重新应用面板限额后再开机。虚拟机内重启不能重建 QEMU 进程。详见[实例访问与网络](../docs/INSTANCE_ACCESS.md)。
 
@@ -108,7 +109,7 @@ agent/
     ├── hostinfo/         宿主机状态：/proc 中的 CPU、内存、负载、进程，根分区用量
     ├── pve/              本机 Proxmox VE 检测、配置解析、QEMU PID 与 pvesh 状态查询
     ├── portmap/          NAT 端口映射（nftables inet paledove_nat + IPv6 转发）
-    ├── protection/       本地资源滥用防护（独立采样、CPU/网络状态机、PVE 原生执行、本地持久化与恢复）
+    ├── protection/       本地资源滥用防护（CPU、硬盘与网络采样、判断、PVE 原生执行、本地持久化与恢复）
     ├── upgrade/          自动升级
     ├── nodetest/         节点测试（ICMP / TCP Ping）
     ├── instances/        实例资源上报

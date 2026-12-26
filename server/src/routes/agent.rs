@@ -615,6 +615,7 @@ async fn post_node_report(
                 && ta.get("ready").and_then(|b| b.as_bool()) == Some(true)
         });
 
+    let local_pve = crate::services::protection::matches_local_pve(obj.get("pve"), &auth.node.pve_node);
     save_host_report(&st, auth.node.id, val, Some(&ctx.0.ip)).await?;
 
     if auth.secret.is_some() && auth.node.traffic_source == "agent" && has_cap("public-traffic-v1") && traffic_ready {
@@ -721,8 +722,13 @@ async fn post_node_report(
             }
         }
         if has_cap(crate::services::protection::CAPABILITY) {
-            let prot_node =
-                crate::services::protection::maybe_auto_initiate_takeover(&st, &auth.node).await;
+            let prot_node = if local_pve {
+                crate::services::protection::maybe_auto_initiate_takeover(
+                    &st, &auth.node, has_cap(crate::services::protection::DISK_CAPABILITY),
+                ).await
+            } else {
+                auth.node.clone()
+            };
             reply.insert(
                 "protection".into(),
                 crate::services::protection::heartbeat_hint(&prot_node),

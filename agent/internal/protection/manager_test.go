@@ -83,7 +83,6 @@ func (e *fakeExecutor) ReadConfig(_ context.Context, _ string, guestType string,
 func (e *fakeExecutor) Apply(_ context.Context, req ApplyRequest) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	e.calls = append(e.calls, req)
 	if e.failNext != nil {
 		err := e.failNext
 		e.failNext = nil
@@ -91,6 +90,11 @@ func (e *fakeExecutor) Apply(_ context.Context, req ApplyRequest) error {
 	}
 	k := GuestKey{Type: req.GuestType, VMID: req.VMID}
 	cfg := e.configs[k]
+	// 与实际 PVEExecutor 一致，只记录真实变更，重放已生效的配置时不写入。
+	if req.DiskLimits == nil && !req.UpdateNetwork && req.SetCPULimit != nil && cfg.HasCPULimit && *req.SetCPULimit == cfg.CPULimit {
+		return nil
+	}
+	e.calls = append(e.calls, req)
 	if cfg.Raw == nil {
 		cfg.Raw = map[string]string{}
 	}
@@ -223,6 +227,9 @@ func TestManagerOfflineTriggerAutoRecoverAndReconnectSync(t *testing.T) {
 	}
 	if ist.Network.Status != StatusLimited || ist.Network.AppliedLimit == nil || *ist.Network.AppliedLimit != 10 {
 		t.Fatalf("expected offline Network LIMITED=10, got %+v", ist.Network)
+	}
+	if ist.CPU.EffectiveLimit == nil || *ist.CPU.EffectiveLimit != 0.8 || ist.Network.EffectiveLimit == nil || *ist.Network.EffectiveLimit != 10 {
+		t.Fatalf("missing confirmed PVE limits: %+v", ist)
 	}
 	if exec.configs[GuestKey{Type: "qemu", VMID: 101}].CPULimit != 0.8 {
 		t.Fatalf("expected PVE cpulimit=0.8, got %v", exec.configs[GuestKey{Type: "qemu", VMID: 101}].CPULimit)

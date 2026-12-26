@@ -115,6 +115,20 @@ func EvaluateCPU(
 
 	rule := inst.CPU
 	enabled := rule != nil && rule.Enabled
+	// pvestatd 停止更新时，重复的集群快照不能累计成持续超限。
+	if sample.CPUValid && sample.CPUUptime > 0 {
+		if sample.CPUUptime != st.lastCPUUptime {
+			if sample.CPUUptime < st.lastCPUUptime {
+				resetObservation(st)
+			}
+			st.lastCPUUptime, st.lastCPUUpdate = sample.CPUUptime, mono
+		} else if mono-st.lastCPUUpdate >= 30*time.Second {
+			sample.CPUValid = false
+		}
+	}
+	if !enabled || !hasSample || !sample.Running || !sample.CPUValid {
+		st.UsagePercent, st.SampledAt = nil, 0
+	}
 
 	// 1. 规则被禁用：如果当前仍处于临时限制或待恢复，尽快恢复正常基础配额。
 	if !enabled {

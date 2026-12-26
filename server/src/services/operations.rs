@@ -9,7 +9,7 @@ use crate::db_params;
 use crate::error::AppError;
 use crate::i18n::{run_with_locale, t, t_for, t_vars, t_vars_for, Locale};
 use crate::pve::types::{
-    build_pve_description, detect_qemu_root_key, replace_disk_io, value_to_string, PveApi,
+    build_pve_description, detect_qemu_root_key, value_to_string, PveApi,
     PveConfig,
 };
 use crate::services::allocation::{allocate_vmid_db, host_used_vmids};
@@ -28,7 +28,7 @@ use crate::services::node_switch::run_switch;
 use crate::services::portmap::{bump_portmap_version, reconcile_port_mappings};
 use crate::services::provisioning_network::{sync_provisioning_network, with_provisioning_recovery};
 use crate::services::spec::{
-    build_create_request, build_ipv6_net, build_limits_config, build_primary_net, disk_limits,
+    build_create_request, build_ipv6_net, build_limits_config, build_primary_net, merge_disk_config,
     is_volume_slot, onboot_value, split_pve_config, CloudInitVars,
 };
 use crate::services::volumes::delete_instance_volumes;
@@ -839,19 +839,15 @@ async fn handle_task(
                 };
                 root_key_out = root_key.clone();
                 if vm {
-                    let io = disk_limits(&fresh.inst);
-                    if let Some(cur) = remote.config.get(&root_key) {
-                        set.insert(
-                            root_key.clone(),
-                            json!(replace_disk_io(&value_to_string(cur), Some(&io))),
-                        );
-                    }
+                    let old = payload.get("oldDiskRates")
+                        .and_then(|v| serde_json::from_value::<[i32; 2]>(v.clone()).ok());
                     for (k, v) in &remote.config {
-                        if is_volume_slot(k) && k.starts_with("scsi") {
-                            set.insert(
-                                k.clone(),
-                                json!(replace_disk_io(&value_to_string(v), Some(&io))),
-                            );
+                        if k == &root_key || (is_volume_slot(k) && k.starts_with("scsi")) {
+                            let raw = value_to_string(v);
+                            let next = merge_disk_config(&fresh.inst, &fresh.node, &raw, old);
+                            if next != raw {
+                                set.insert(k.clone(), json!(next));
+                            }
                         }
                     }
                 }

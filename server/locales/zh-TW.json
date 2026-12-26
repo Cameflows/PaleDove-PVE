@@ -408,6 +408,7 @@
   "limits.protectionNetwork": "請先設定網路頻寬，臨時限速須低於上下行非零上限的較小值。",
   "protection.reportTooLarge": "防護狀態上報體積或條目數超過限制，請分批上報。",
   "protection.invalidGeneration": "防護執行代次無效，拒絕覆蓋本地狀態。",
+  "protection.busy": "防護執行方式正在交接或有指令尚未確認，請等待同步完成後重試。",
   "protection.invalidMode": "無效的防護執行方式，僅支援 agent 或 panel。",
   "protection.agentRequired": "需要已簽名、線上且支援本地防護（resource-protection-v1）的主機 Agent 才能切換到主機本地執行。",
   "protection.agentOfflineRelease": "主機 Agent 目前離線，可能仍在主機本地執行防護。為避免雙執行者衝突，請等待 Agent 恢復線上後再安全交接；若 Agent 已徹底停止或解除安裝，請確認後再使用強制切換。",

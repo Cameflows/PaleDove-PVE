@@ -507,7 +507,8 @@ async fn apply_instance_patch(
         || bandwidth_out != before.bandwidth_out
         || throttle_rate != before.throttle_rate;
     let protection_changed = resource_protection != before.resource_protection;
-    if cpu_base_changed || net_changed || protection_changed {
+    let disk_changed = disk_read != before.disk_read || disk_write != before.disk_write;
+    if cpu_base_changed || net_changed || disk_changed || protection_changed {
         crate::services::protection::bump_node_version(&st.db, before.node_id).await;
     }
     let other_changed = memory != before.memory
@@ -526,6 +527,7 @@ async fn apply_instance_patch(
             "updateCores": cpu != before.cpu,
             "cpuChanged": cpu_base_changed,
             "netChanged": net_changed,
+            "oldDiskRates": [before.disk_read, before.disk_write],
             "oldCpuLimit": old_cpu_limit,
             "oldNetRate": old_net_rate,
         })

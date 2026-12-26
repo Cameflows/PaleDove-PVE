@@ -1,4 +1,4 @@
-// Package protection 在 Proxmox VE 宿主机本地自主执行 CPU 与网络滥用防护：
+// Package protection 在 Proxmox VE 宿主机本地自主执行 CPU、硬盘和网络滥用防护：
 // 定时批量采集 PVE 原生监控指标或宿主机公网过滤计数、本地判断持续超限、通过 PVE 原生 API 执行限速与到期自动恢复、
 // 本地持久化运行状态并在面板离线期间持续运行、面板重连后同步最终状态。
 package protection
@@ -64,13 +64,14 @@ func rulesEqual(a, b *Rule) bool {
 	return *a == *b
 }
 
-// Cap 生效中的临时限额（limit 为 CPU 百分比或网络 Mbps；until 为 UTC 毫秒时间戳）
+// Cap 生效中的临时限额（CPU 百分比、硬盘 MB/s 或网络 Mbps，until 为 UTC 毫秒时间戳）
 type Cap struct {
 	Limit int   `json:"limit"`
 	Until int64 `json:"until"`
 }
 
 type InitialCaps struct {
+	Disk    *Cap `json:"disk,omitempty"`
 	CPU     *Cap `json:"cpu,omitempty"`
 	Network *Cap `json:"network,omitempty"`
 }
@@ -82,8 +83,12 @@ type InstanceRule struct {
 	VMID             int         `json:"vmid"`
 	Type             string      `json:"type"` // "qemu" | "lxc"
 	Status           string      `json:"status"`
+	LastReinstallAt  int64       `json:"lastReinstallAt,omitempty"`
 	Cores            int         `json:"cores"`
 	CPUAllowance     *int        `json:"cpuAllowance"`
+	DiskRead         int         `json:"diskRead"`
+	DiskWrite        int         `json:"diskWrite"`
+	Disk             *Rule       `json:"disk,omitempty"`
 	BandwidthIn      int         `json:"bandwidthIn"`
 	BandwidthOut     int         `json:"bandwidthOut"`
 	TrafficThrottled bool        `json:"trafficThrottled"`
@@ -101,7 +106,7 @@ type Command struct {
 	VMID       *int   `json:"vmid,omitempty"`
 	Name       string `json:"name"`
 	Type       string `json:"type"`
-	Kind       string `json:"kind"`   // "cpu" | "network" | "all"
+	Kind       string `json:"kind"`   // "cpu" | "network" | "disk" | "all"
 	Action     string `json:"action"` // "RELEASE"
 	CreatedAt  int64  `json:"createdAt"`
 }
@@ -114,6 +119,8 @@ type NodeRules struct {
 	Mode           string           `json:"mode"`
 	Generation     int64            `json:"generation"`
 	Version        int64            `json:"version"`
+	LastSeq        int64            `json:"lastSeq,omitempty"`
+	DiskManaged    bool             `json:"diskManaged"`
 	Interval       int              `json:"interval"`
 	TrafficSource  string           `json:"trafficSource"`
 	TrafficTargets *traffic.Targets `json:"trafficTargets,omitempty"`
@@ -134,8 +141,9 @@ type PendingIntent struct {
 	CreatedAt      int64    `json:"createdAt"`
 }
 
-// ResourceState 单台实例的单项资源（CPU 或网络）运行状态
+// ResourceState 单台实例的单项资源运行状态
 type ResourceState struct {
+	DiskRates      *[2]float64    `json:"diskRates,omitempty"`
 	Status         string         `json:"status"`
 	UsagePercent   *float64       `json:"usagePercent,omitempty"`
 	CurrentMbps    *float64       `json:"currentMbps,omitempty"`
@@ -143,6 +151,7 @@ type ResourceState struct {
 	TriggeredAt    int64          `json:"triggeredAt,omitempty"`
 	Until          int64          `json:"until,omitempty"`
 	AppliedLimit   *int           `json:"appliedLimit,omitempty"`
+	EffectiveLimit *float64       `json:"effectiveLimit,omitempty"` // PVE 已确认的 CPU 核数或单卡 Mbps
 	NormalLimit    *int           `json:"normalLimit,omitempty"`
 	Reason         string         `json:"reason,omitempty"`
 	LastError      string         `json:"lastError,omitempty"`
@@ -155,6 +164,8 @@ type ResourceState struct {
 	obsMono        time.Duration
 	lastSampleMono time.Duration
 	lastUptime     int64
+	lastCPUUptime  int64
+	lastCPUUpdate  time.Duration
 }
 
 // InstanceState 单台实例持久化与运行状态
@@ -164,8 +175,12 @@ type InstanceState struct {
 	Name            string        `json:"name"`
 	Type            string        `json:"type"`
 	LastRuleVersion int64         `json:"lastRuleVersion"`
+	LastReinstallAt int64         `json:"lastReinstallAt,omitempty"`
 	LastCPURule     *Rule         `json:"lastCpuRule,omitempty"`
 	LastNetRule     *Rule         `json:"lastNetRule,omitempty"`
+	DiskManaged     bool          `json:"diskManaged,omitempty"`
+	Disk            ResourceState `json:"disk"`
+	diskBaseline    diskBaseline
 	CPU             ResourceState `json:"cpu"`
 	Network         ResourceState `json:"network"`
 	Dirty           bool          `json:"dirty,omitempty"`
@@ -176,6 +191,7 @@ type InstanceState struct {
 
 // NetBaseline 网络采样上一次基线（纯内存，使用单调时钟）
 type NetBaseline struct {
+	perNIC    nicCounters
 	Valid     bool
 	Mono      time.Duration
 	Uptime    int64
@@ -191,7 +207,7 @@ type PendingEvent struct {
 	InstanceID   *int     `json:"instanceId,omitempty"`
 	VMID         *int     `json:"vmid,omitempty"`
 	Name         string   `json:"name,omitempty"`
-	Kind         string   `json:"kind"`   // "cpu" | "network" | "handover"
+	Kind         string   `json:"kind"`   // "cpu" | "network" | "disk" | "handover"
 	Action       string   `json:"action"` // "TRIGGERED" | "RECOVERED" | "RELEASED" | "ERROR" | "HANDOVER"
 	LimitValue   *int     `json:"limitValue,omitempty"`
 	UsagePercent *float64 `json:"usagePercent,omitempty"`
@@ -224,6 +240,7 @@ type PersistentState struct {
 	NodeID          int                      `json:"nodeId"`
 	Mode            string                   `json:"mode"`
 	Generation      int64                    `json:"generation"`
+	RuleVersion     int64                    `json:"ruleVersion,omitempty"`
 	Seq             int64                    `json:"seq"`
 	PendingAck      *HandoverAck             `json:"pendingAck,omitempty"`
 	HandledCommands map[string]CommandResult `json:"handledCommands,omitempty"`
@@ -234,19 +251,23 @@ type PersistentState struct {
 
 // 上报到面板 POST /api/agent/nodes/protection-state 的数据结构
 type ResourceStateReport struct {
-	Status         string   `json:"status"`
-	UsagePercent   *float64 `json:"usagePercent,omitempty"`
-	CurrentMbps    *float64 `json:"currentMbps,omitempty"`
-	ObservingSince *int64   `json:"observingSince,omitempty"`
-	TriggeredAt    *int64   `json:"triggeredAt,omitempty"`
-	Until          *int64   `json:"until,omitempty"`
-	AppliedLimit   *int     `json:"appliedLimit,omitempty"`
-	NormalLimit    *int     `json:"normalLimit,omitempty"`
-	Reason         string   `json:"reason,omitempty"`
-	LastError      string   `json:"lastError,omitempty"`
+	DiskRates      *[2]float64 `json:"diskRates,omitempty"`
+	Status         string      `json:"status"`
+	EffectiveLimit *float64    `json:"effectiveLimit,omitempty"`
+	SampledAt      *int64      `json:"sampledAt"`
+	UsagePercent   *float64    `json:"usagePercent,omitempty"`
+	CurrentMbps    *float64    `json:"currentMbps,omitempty"`
+	ObservingSince *int64      `json:"observingSince,omitempty"`
+	TriggeredAt    *int64      `json:"triggeredAt,omitempty"`
+	Until          *int64      `json:"until,omitempty"`
+	AppliedLimit   *int        `json:"appliedLimit,omitempty"`
+	NormalLimit    *int        `json:"normalLimit,omitempty"`
+	Reason         string      `json:"reason,omitempty"`
+	LastError      string      `json:"lastError,omitempty"`
 }
 
 type InstanceStateReport struct {
+	Disk        *ResourceStateReport `json:"disk,omitempty"`
 	InstanceID  int                  `json:"instanceId"`
 	VMID        int                  `json:"vmid"`
 	Name        string               `json:"name"`
@@ -286,11 +307,15 @@ type GuestKey struct {
 
 // GuestSample 单个采样周期内采集到的实例指标
 type GuestSample struct {
+	DiskBytes [2]uint64
+	DiskValid bool
+	perNIC    nicCounters
 	VMID      int
 	Type      string
 	Running   bool
 	CPURatio  float64
 	CPUValid  bool
+	CPUUptime int64
 	CPUs      float64
 	Uptime    int64
 	NetRx     uint64
@@ -298,6 +323,17 @@ type GuestSample struct {
 	NetValid  bool
 	NetGen    string
 	NICSetKey string
+}
+
+// 保留两张公网网卡各自的收发计数，避免另一张卡的增量掩盖计数器重置。
+type nicCounters [2][2]uint64
+
+func (n *nicCounters) set(dev string, rx, tx uint64) {
+	index := 0
+	if dev == "net1" {
+		index = 1
+	}
+	n[index] = [2]uint64{rx, tx}
 }
 
 // GuestConfigSnapshot 单台实例的 PVE 配置快照（写入前校验归属、锁定与 digest）
@@ -313,6 +349,7 @@ type GuestConfigSnapshot struct {
 
 // ApplyRequest 合并后的单台实例 PVE 限额变更请求
 type ApplyRequest struct {
+	DiskLimits       *[2]int
 	PVENode          string
 	GuestType        string
 	VMID             int

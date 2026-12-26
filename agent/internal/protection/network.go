@@ -167,6 +167,8 @@ func EvaluateNetwork(
 
 	rule := inst.Network
 	enabled := rule != nil && rule.Enabled && baseMbps > 0
+	// 只展示本轮有效的速率，计数器中断后不复用旧占比。
+	st.UsagePercent, st.CurrentMbps, st.SampledAt = nil, nil, 0
 
 	// 1. 规则禁用或基础带宽未配置：若有残留临时限速，尽快恢复。
 	if !enabled {
@@ -286,6 +288,7 @@ func EvaluateNetwork(
 // 若基线不存在、间隔过长、计数器回绕/重置、代次变化、网卡变化或实例重启，则重建基线并返回 false。
 func computeNetMbps(base *NetBaseline, sample GuestSample, mono time.Duration, maxGap time.Duration) (float64, bool) {
 	nextBase := NetBaseline{
+		perNIC:    sample.perNIC,
 		Valid:     true,
 		Mono:      mono,
 		Uptime:    sample.Uptime,
@@ -314,6 +317,12 @@ func computeNetMbps(base *NetBaseline, sample GuestSample, mono time.Duration, m
 	if sample.NetRx < base.Rx || sample.NetTx < base.Tx {
 		*base = nextBase
 		return 0, false
+	}
+	for i, counters := range sample.perNIC {
+		if counters[0] < base.perNIC[i][0] || counters[1] < base.perNIC[i][1] {
+			*base = nextBase
+			return 0, false
+		}
 	}
 	dtSec := dt.Seconds()
 	rxMbps := float64(sample.NetRx-base.Rx) * 8.0 / dtSec / 1_000_000.0

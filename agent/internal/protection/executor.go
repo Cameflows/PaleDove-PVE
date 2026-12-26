@@ -37,6 +37,7 @@ const (
 // 5. 若 PVE 返回异步 UPID，轮询任务完成并验证 exitstatus 后才标记成功。
 type PVEExecutor struct {
 	pve              *pve.Client
+	localNode        string
 	sem              chan struct{}
 	instMuLock       sync.Mutex
 	instMu           map[int]*sync.Mutex
@@ -47,6 +48,7 @@ type PVEExecutor struct {
 func NewPVEExecutor(pveClient *pve.Client) *PVEExecutor {
 	return &PVEExecutor{
 		pve:              pveClient,
+		localNode:        pveClient.LocalNode(),
 		sem:              make(chan struct{}, defaultWriteConcurrency),
 		instMu:           map[int]*sync.Mutex{},
 		taskPollInterval: defaultTaskPollInterval,
@@ -67,8 +69,8 @@ func (e *PVEExecutor) lockInstance(instanceID int) func() {
 }
 
 func (e *PVEExecutor) ReadConfig(ctx context.Context, pveNode, guestType string, vmid int) (GuestConfigSnapshot, error) {
-	if !pve.ValidNodeName(pveNode) {
-		return GuestConfigSnapshot{}, fmt.Errorf("无效的 PVE 节点名 %q", pveNode)
+	if !pve.ValidNodeName(pveNode) || pveNode != e.localNode {
+		return GuestConfigSnapshot{}, fmt.Errorf("%w：目标节点 %q 与本机 %q 不匹配", ErrOwnershipMismatch, pveNode, e.localNode)
 	}
 	if guestType != "qemu" && guestType != "lxc" {
 		return GuestConfigSnapshot{}, fmt.Errorf("无效的实例类型 %q", guestType)
@@ -175,10 +177,7 @@ func (e *PVEExecutor) Apply(ctx context.Context, req ApplyRequest) error {
 			for _, nic := range nics {
 				raw, exists := cfg.Raw[nic]
 				if !exists || strings.TrimSpace(raw) == "" {
-					if nic == "net0" {
-						return fmt.Errorf("实例 %d（VMID %d）缺少主网卡 net0 配置，已停止修改", req.InstanceID, req.VMID)
-					}
-					continue
+					return fmt.Errorf("实例 %d（VMID %d）缺少公网网卡 %s 配置，已停止修改", req.InstanceID, req.VMID, nic)
 				}
 				next, nicChanged := UpdateNICRate(raw, req.TargetNetRateMBS)
 				if nicChanged {
@@ -188,14 +187,27 @@ func (e *PVEExecutor) Apply(ctx context.Context, req ApplyRequest) error {
 			}
 		}
 
+		if req.DiskLimits != nil {
+			if req.GuestType != "qemu" {
+				return errors.New("仅 KVM 支持硬盘带宽限制")
+			}
+			diskArgs, err := diskConfigArgs(cfg.Raw, *req.DiskLimits)
+			if err != nil {
+				return fmt.Errorf("%w: %w", errDiskConfig, err)
+			}
+			args = append(args, diskArgs...)
+			changed = changed || len(diskArgs) > 0
+		}
+
 		// 防止重复写入相同的 PVE 参数
 		if !changed {
 			return nil
 		}
 
-		if cfg.Digest != "" {
-			args = append(args, "--digest", cfg.Digest)
+		if cfg.Digest == "" {
+			return fmt.Errorf("实例 %d 缺少 PVE 配置 digest，拒绝覆盖", req.InstanceID)
 		}
+		args = append(args, "--digest", cfg.Digest)
 		args = append(args, "--output-format", "json")
 
 		out, stderr, err := e.pve.RunJSON(ctx, "pvesh", args...)

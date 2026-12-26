@@ -89,6 +89,9 @@ export function NodeProtectionCard({ node }: { node: NodeDTO }) {
             )}
           </div>
           <p className="mt-0.5 text-xs text-fg-3">{t('nodeProtection.desc')}</p>
+          {d && (d.diskAgentMissing
+            ? <p className="mt-1 text-xs text-warning-text">{t('nodeProtection.diskAgentMissing')}</p>
+            : <p className="mt-1 text-xs text-fg-2">{t(d.diskManaged ? 'nodeProtection.diskAgent' : 'nodeProtection.diskPanel')}</p>)}
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
@@ -97,7 +100,7 @@ export function NodeProtectionCard({ node }: { node: NodeDTO }) {
               aria-label={t('nodeProtection.execMode')}
               className="w-52 text-xs"
               value={effectiveSelectValue}
-              disabled={switchMode.isPending}
+              disabled={switchMode.isPending || d.handover !== 'NONE' || (d.counts.pendingCommands > 0 && d.agentOnline)}
               options={[
                 {
                   value: 'agent',
@@ -135,10 +138,18 @@ export function NodeProtectionCard({ node }: { node: NodeDTO }) {
         </div>
       ) : d ? (
         <div className="space-y-4 p-4 sm:p-5">
-          {d.mode === 'agent' && !d.agentOnline && (
+          {d.counts.pendingCommands > 0 && (
+            <Alert tone="warning">{t('nodeProtection.pendingCommands', { n: d.counts.pendingCommands })}</Alert>
+          )}
+          {(d.mode === 'agent' || d.handover !== 'NONE') && !d.agentOnline && (
             <Alert tone="warning" title={t('nodeProtection.offlineTitle')}>
               <div className="space-y-1">
                 <p>{t('nodeProtection.offlineDesc')}</p>
+                {d.handover !== 'NONE' && (
+                  <Button size="sm" variant="ghost" onClick={() => setForceOpen(true)}>
+                    {t('nodeProtection.forceConfirm')}
+                  </Button>
+                )}
                 {d.reportedAt && (
                   <p className="text-xs opacity-90">
                     {t('nodeProtection.lastReportedAt')}: {formatDate(d.reportedAt, 'YYYY/MM/DD HH:mm:ss')}
@@ -155,7 +166,7 @@ export function NodeProtectionCard({ node }: { node: NodeDTO }) {
           )}
 
           {/* 核心统计指标 */}
-          <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+          <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5">
             <div className="rounded-lg border border-line bg-surface-2/50 px-3.5 py-2.5">
               <div className="text-xs text-fg-3">{t('nodeProtection.protectedCount')}</div>
               <div className="tabular mt-1 text-xl font-semibold text-fg">{d.counts.protected}</div>
@@ -170,6 +181,12 @@ export function NodeProtectionCard({ node }: { node: NodeDTO }) {
               <div className="text-xs text-fg-3">{t('nodeProtection.networkLimitedCount')}</div>
               <div className={`tabular mt-1 text-xl font-semibold ${d.counts.networkLimited > 0 ? 'text-warning-text' : 'text-fg'}`}>
                 {d.counts.networkLimited}
+              </div>
+            </div>
+            <div className="rounded-lg border border-line bg-surface-2/50 px-3.5 py-2.5">
+              <div className="text-xs text-fg-3">{t('nodeProtection.diskLimitedCount')}</div>
+              <div className={`tabular mt-1 text-xl font-semibold ${d.counts.diskLimited > 0 ? 'text-warning-text' : 'text-fg'}`}>
+                {d.counts.diskLimited}
               </div>
             </div>
             <div className="rounded-lg border border-line bg-surface-2/50 px-3.5 py-2.5">

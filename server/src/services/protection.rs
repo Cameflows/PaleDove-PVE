@@ -4,10 +4,9 @@
 //!   abuse protection locally on the PVE host (`protectionMode = "agent"`).
 //! - Legacy / agentless nodes continue to run CPU and network protection in the
 //!   panel (`protectionMode = "panel"`).
-//! - Disk abuse protection remains executed by the Rust panel regardless of node
-//!   execution mode, and its state is kept strictly isolated from Agent CPU/network
-//!   state reports.
-use std::collections::HashMap;
+//! - Disk protection is delegated only after a signed disk-capable Agent connects.
+//!   Older Agents keep CPU/network ownership while the panel handles disk.
+use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
@@ -31,6 +30,15 @@ use crate::shared::{is_vm_type, iso, opt_iso, parse_ipv6_list};
 use crate::state::AppState;
 
 pub const CAPABILITY: &str = "resource-protection-v1";
+pub const DISK_CAPABILITY: &str = "disk-protection-v1";
+
+pub fn matches_local_pve(info: Option<&Value>, expected: &str) -> bool {
+    info.is_some_and(|pve| {
+        pve["available"] == true
+            && pve["node"].as_str().is_some_and(|name| !name.is_empty() && (expected.is_empty() || name == expected))
+    })
+}
+
 pub const DEFAULT_INTERVAL_SEC: i64 = 10;
 pub const MAX_REPORT_BODY_BYTES: usize = 512 * 1024;
 pub const MAX_REPORT_INSTANCES: usize = 200;
@@ -195,6 +203,8 @@ impl ProtectionState {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ResourceRuntime {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_rates: Option<[f64; 2]>,
     pub status: String,
     pub source: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -209,6 +219,8 @@ pub struct ResourceRuntime {
     pub until: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub applied_limit: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_limit: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub normal_limit: Option<i32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -318,7 +330,19 @@ pub async fn clear_instance_protection(db: &Db, instance_id: i32) {
 /// first connects with a signed Agent advertising `resource-protection-v1`.
 /// If an admin later explicitly switches the node back to `panel` (generation >= 3),
 /// this function does not override the admin's choice.
-pub async fn maybe_auto_initiate_takeover(state: &AppState, node: &NodeRow) -> NodeRow {
+pub async fn maybe_auto_initiate_takeover(state: &AppState, node: &NodeRow, disk: bool) -> NodeRow {
+    // A node already using the CPU/network Agent can upgrade without resetting its timers.
+    // Persist ownership across disconnects. A missing heartbeat never returns disk to the panel.
+    if disk && node.protection_mode == "agent" && node.protection_handover == "NONE" && !node.protection_disk_agent {
+        let _ = state.db.execute(
+            r#"UPDATE "Node" SET "protectionDiskAgent" = TRUE,
+                "protectionRuleVersion" = "protectionRuleVersion" + 1, "updatedAt" = $1
+               WHERE "id" = $2 AND "protectionGeneration" = $3 AND "protectionMode" = 'agent'
+                 AND "protectionHandover" = 'NONE' AND NOT "protectionDiskAgent""#,
+            db_params![Utc::now(), node.id, node.protection_generation],
+        ).await;
+        return find_node_by_id(&state.db, node.id).await.ok().flatten().unwrap_or_else(|| node.clone());
+    }
     if node.protection_mode != "panel"
         || node.protection_handover != "NONE"
         || node.protection_generation != 1
@@ -330,6 +354,7 @@ pub async fn maybe_auto_initiate_takeover(state: &AppState, node: &NodeRow) -> N
         .execute(
             r#"UPDATE "Node"
                SET "protectionHandover" = 'TO_AGENT',
+                   "protectionDiskAgent" = $3,
                    "protectionGeneration" = "protectionGeneration" + 1,
                    "protectionRuleVersion" = "protectionRuleVersion" + 1,
                    "protectionError" = NULL,
@@ -338,7 +363,7 @@ pub async fn maybe_auto_initiate_takeover(state: &AppState, node: &NodeRow) -> N
                  AND "protectionMode" = 'panel'
                  AND "protectionHandover" = 'NONE'
                  AND "protectionGeneration" = 1"#,
-            db_params![Utc::now(), node.id],
+            db_params![Utc::now(), node.id, disk],
         )
         .await
         .unwrap_or(0);
@@ -382,23 +407,33 @@ pub async fn build_agent_rules(state: &AppState, node: &NodeRow) -> Result<Value
         )
         .await?;
     let mut instances = Vec::with_capacity(rows.len());
+    let mut last_seq = 0;
     for row in rows {
         let inst = InstanceRow::from_row(&row);
         let Some(vmid) = inst.vmid else { continue };
+        let runtime = ProtectionRuntime::from_json(inst.protection_runtime.as_ref());
+        if runtime.generation == node.protection_generation {
+            last_seq = last_seq.max(runtime.seq);
+        }
         let rules = parse_rules(inst.resource_protection.as_ref());
         let mut public_nics = vec!["net0"];
         if !parse_ipv6_list(inst.public_ipv6.as_deref()).is_empty() {
             public_nics.push("net1");
         }
         let guest_type = if is_vm_type(&inst.r#type) { "qemu" } else { "lxc" };
+        let disk = node.agent_manages_disk() && guest_type == "qemu";
         instances.push(json!({
             "instanceId": inst.id,
             "name": inst.name,
             "vmid": vmid,
             "type": guest_type,
             "status": inst.status,
+            "lastReinstallAt": inst.last_reinstall_at.map(|at| at.timestamp_millis()),
             "cores": inst.cpu,
             "cpuAllowance": inst.cpu_allowance,
+            "diskRead": inst.disk_read,
+            "diskWrite": inst.disk_write,
+            "disk": rules.disk.filter(|_| disk),
             "bandwidthIn": inst.bandwidth_in,
             "bandwidthOut": inst.bandwidth_out,
             "trafficThrottled": inst.traffic_throttled,
@@ -408,6 +443,7 @@ pub async fn build_agent_rules(state: &AppState, node: &NodeRow) -> Result<Value
             "network": rules.network,
             "initialCaps": {
                 "cpu": inst.protection_state.cpu,
+                "disk": inst.protection_state.disk.as_ref().filter(|_| disk),
                 "network": inst.protection_state.network,
             },
         }));
@@ -458,6 +494,8 @@ pub async fn build_agent_rules(state: &AppState, node: &NodeRow) -> Result<Value
         "mode": wire_mode(node),
         "generation": node.protection_generation,
         "version": node.protection_rule_version,
+        "lastSeq": last_seq,
+        "diskManaged": node.agent_manages_disk(),
         "interval": DEFAULT_INTERVAL_SEC,
         "trafficSource": node.traffic_source,
         "trafficTargets": traffic_targets,
@@ -492,7 +530,13 @@ pub struct AgentCommandResult {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentResourceStateItem {
+    #[serde(default)]
+    pub disk_rates: Option<[f64; 2]>,
     pub status: String,
+    #[serde(default)]
+    pub sampled_at: Option<i64>,
+    #[serde(default)]
+    pub effective_limit: Option<f64>,
     #[serde(default)]
     pub usage_percent: Option<f64>,
     #[serde(default)]
@@ -529,6 +573,8 @@ pub struct AgentInstanceStateItem {
     pub sampled_at: Option<i64>,
     #[serde(default)]
     pub cpu: Option<AgentResourceStateItem>,
+    #[serde(default)]
+    pub disk: Option<AgentResourceStateItem>,
     #[serde(default)]
     pub network: Option<AgentResourceStateItem>,
 }
@@ -608,6 +654,7 @@ fn item_to_runtime(item: AgentResourceStateItem, sampled_at: Option<i64>) -> (Re
         _ => None,
     };
     let rt = ResourceRuntime {
+        disk_rates: item.disk_rates.filter(|rates| rates.iter().all(|v| v.is_finite() && *v >= 0.0)),
         status,
         source: "agent".to_string(),
         usage_percent: item.usage_percent.filter(|v| v.is_finite() && *v >= 0.0),
@@ -616,10 +663,11 @@ fn item_to_runtime(item: AgentResourceStateItem, sampled_at: Option<i64>) -> (Re
         triggered_at: item.triggered_at.filter(|v| *v > 0),
         until: item.until.filter(|v| *v > 0),
         applied_limit: item.applied_limit.filter(|v| *v > 0),
+        effective_limit: item.effective_limit.filter(|v| v.is_finite() && *v > 0.0),
         normal_limit: item.normal_limit.filter(|v| *v >= 0),
         reason: truncate_opt(item.reason, 500),
         last_error: truncate_opt(item.last_error, 500),
-        sampled_at,
+        sampled_at: item.sampled_at.or(sampled_at.filter(|_| item.usage_percent.is_some())),
     };
     (rt, cap)
 }
@@ -629,7 +677,9 @@ pub async fn ingest_agent_state(
     node: &NodeRow,
     payload: AgentProtectionStateReport,
 ) -> Result<Value, AppError> {
-    if payload.instances.len() > MAX_REPORT_INSTANCES || payload.events.len() > MAX_REPORT_EVENTS {
+    if payload.instances.len() > MAX_REPORT_INSTANCES || payload.events.len() > MAX_REPORT_EVENTS
+        || payload.command_results.len() > MAX_REPORT_INSTANCES
+    {
         return Err(AppError::bad_request(t("protection.reportTooLarge")));
     }
 
@@ -638,53 +688,74 @@ pub async fn ingest_agent_state(
         .await?
         .ok_or_else(|| AppError::not_found(t("node.notFound")))?;
 
-    if payload.generation < fresh_node.protection_generation {
-        return Ok(json!({
-            "accepted": false,
-            "stale": true,
-            "generation": fresh_node.protection_generation,
-            "version": fresh_node.protection_rule_version,
-            "mode": wire_mode(&fresh_node),
-        }));
+    let stale = || json!({
+        "accepted": false,
+        "stale": true,
+        "generation": fresh_node.protection_generation,
+        "version": fresh_node.protection_rule_version,
+        "mode": wire_mode(&fresh_node),
+    });
+    if payload.generation < fresh_node.protection_generation
+        || !fresh_node.agent_manages_protection()
+        || payload.rule_version < fresh_node.protection_rule_version
+    {
+        return Ok(stale());
     }
-    if payload.generation > fresh_node.protection_generation {
+    if payload.generation > fresh_node.protection_generation
+        || payload.rule_version != fresh_node.protection_rule_version
+        || payload.seq <= 0
+    {
         return Err(AppError::bad_request(t("protection.invalidGeneration")));
+    }
+    if let Some(ack) = &payload.handover_ack {
+        if ack.generation != payload.generation || ack.rule_version != payload.rule_version
+            || !matches!((ack.action.as_str(), fresh_node.protection_handover.as_str()),
+                         ("TAKEOVER", "TO_AGENT") | ("RELEASE", "TO_PANEL"))
+        {
+            return Ok(stale());
+        }
     }
 
     let now = Utc::now();
-    let now_ms = payload.reported_at.filter(|v| *v > 0).unwrap_or_else(|| now.timestamp_millis());
+    let now_ms = now.timestamp_millis();
 
     let node_err = truncate_opt(payload.node_error, 500);
-    let synced_ver = if payload.rule_version > 0 {
-        Some(payload.rule_version.max(fresh_node.protection_synced_version.unwrap_or(0)))
-    } else {
-        fresh_node.protection_synced_version
-    };
-    let synced_at = if payload.rule_version > 0 {
-        Some(now)
-    } else {
-        fresh_node.protection_synced_at
-    };
-    state
-        .db
+    let synced_ver = Some(payload.rule_version);
+    // Fence mode/version changes and concurrent batches until all state rows are merged.
+    let mut tx = state.db.begin().await?;
+    let updated = tx
         .execute(
             r#"UPDATE "Node"
                SET "protectionReportedAt" = $1,
                    "protectionSyncedVersion" = $2,
                    "protectionSyncedAt" = $3,
                    "protectionError" = $4
-               WHERE "id" = $5"#,
-            db_params![now, synced_ver, synced_at, node_err, fresh_node.id],
+               WHERE "id" = $5 AND "protectionGeneration" = $6
+                 AND "protectionRuleVersion" = $7 AND "protectionHandover" = $8
+                 AND "protectionMode" = $9"#,
+            db_params![now, synced_ver, now, node_err, fresh_node.id, payload.generation,
+                       payload.rule_version, fresh_node.protection_handover.clone(), fresh_node.protection_mode.clone()],
         )
         .await?;
+    if updated != 1 {
+        tx.rollback().await?;
+        return Ok(stale());
+    }
 
     // Map valid instances owned by THIS node only.
-    let node_instances: HashMap<i32, InstanceRow> = state
-        .db
-        .query_all(
-            r#"SELECT * FROM "Instance" WHERE "nodeId" = $1"#,
-            db_params![fresh_node.id],
-        )
+    let ids: HashSet<i32> = payload.instances.iter().map(|i| i.instance_id)
+        .chain(payload.events.iter().filter_map(|e| e.instance_id))
+        .chain(payload.command_results.iter().map(|c| c.instance_id))
+        .collect();
+    let mut params = db_params![fresh_node.id];
+    params.extend(ids.iter().copied().map(crate::db::Param::from));
+    let placeholders = (2..=params.len()).map(|n| format!("${n}")).collect::<Vec<_>>().join(",");
+    let filter = if ids.is_empty() { "FALSE".to_string() } else { format!(r#""id" IN ({placeholders})"#) };
+    let lock = if tx.is_sqlite() { "" } else { " FOR UPDATE" };
+    let sql = format!(r#"SELECT * FROM "Instance" WHERE "nodeId" = $1 AND {filter}
+                         AND "status" NOT IN ('DELETING','DELETED','MIGRATING','REINSTALLING') ORDER BY "id"{lock}"#);
+    let node_instances: HashMap<i32, InstanceRow> = tx
+        .query_all(&sql, params)
         .await?
         .iter()
         .map(InstanceRow::from_row)
@@ -693,26 +764,26 @@ pub async fn ingest_agent_state(
 
     let mut applied_instances = 0usize;
     let mut ignored_instances = 0usize;
-    let is_handover_or_cmd = payload.handover_ack.is_some() || !payload.command_results.is_empty();
+    let mut seen = HashSet::new();
 
     for item in payload.instances {
         let Some(inst) = node_instances.get(&item.instance_id) else {
             ignored_instances += 1;
             continue;
         };
-        if let Some(ref reported_name) = item.name {
-            if !reported_name.is_empty() && reported_name != &inst.name {
-                ignored_instances += 1;
-                continue;
-            }
+        if item.vmid.is_none() || item.vmid != inst.vmid || item.name.as_deref() != Some(inst.name.as_str())
+            || (item.rule_version != 0 && item.rule_version != payload.rule_version)
+            || (item.seq != 0 && item.seq != payload.seq)
+            || !seen.insert(item.instance_id)
+        {
+            ignored_instances += 1;
+            continue;
         }
         let cur_rt = ProtectionRuntime::from_json(inst.protection_runtime.as_ref());
         let incoming_seq = if item.seq > 0 { item.seq } else { payload.seq };
         let incoming_order = (payload.generation, incoming_seq);
         let current_order = (cur_rt.generation, cur_rt.seq);
-        if incoming_order < current_order
-            || (incoming_order == current_order && incoming_seq > 0 && !is_handover_or_cmd)
-        {
+        if incoming_order <= current_order {
             ignored_instances += 1;
             continue;
         }
@@ -728,7 +799,13 @@ pub async fn ingest_agent_state(
         };
         next_rt.reported_at = Some(now_ms);
 
-        // Agent reports ONLY update cpu and network; disk remains strictly Rust-owned.
+        if fresh_node.agent_manages_disk() && is_vm_type(&inst.r#type) {
+            if let Some(disk_item) = item.disk {
+                let (rt, cap) = item_to_runtime(disk_item, item.sampled_at);
+                next_rt.disk = Some(rt);
+                next_state.disk = cap;
+            }
+        }
         if let Some(cpu_item) = item.cpu {
             let (rt, cap) = item_to_runtime(cpu_item, item.sampled_at);
             next_rt.cpu = Some(rt);
@@ -742,13 +819,12 @@ pub async fn ingest_agent_state(
 
         let state_val = (!next_state.is_empty()).then(|| json!(next_state));
         let rt_val = json!(next_rt);
-        state
-            .db
+        tx
             .execute(
                 r#"UPDATE "Instance"
                    SET "protectionState" = $1, "protectionRuntime" = $2
-                   WHERE "id" = $3 AND "nodeId" = $4"#,
-                db_params![state_val, rt_val, inst.id, fresh_node.id],
+                   WHERE "id" = $3 AND "nodeId" = $4 AND "vmid" = $5"#,
+                db_params![state_val, rt_val, inst.id, fresh_node.id, inst.vmid],
             )
             .await?;
         applied_instances += 1;
@@ -757,9 +833,7 @@ pub async fn ingest_agent_state(
     // Process manual release command confirmations.
     let mut completed_commands = 0usize;
     for res in payload.command_results {
-        if !node_instances.contains_key(&res.instance_id) {
-            continue;
-        }
+        let Some(inst) = node_instances.get(&res.instance_id) else { continue };
         let next_status = match res.status.as_str() {
             "SUCCEEDED" => "SUCCEEDED",
             "FAILED" => "FAILED",
@@ -770,13 +844,14 @@ pub async fn ingest_agent_state(
             .and_then(DateTime::from_timestamp_millis)
             .unwrap_or(now);
         let err_msg = truncate_opt(res.error, 500);
-        let affected = state
-            .db
+        let affected = tx
             .execute(
                 r#"UPDATE "ProtectionCommand"
                    SET "status" = $1, "error" = $2, "completedAt" = $3
-                   WHERE "id" = $4 AND "nodeId" = $5 AND "instanceId" = $6 AND "status" = 'PENDING'"#,
-                db_params![next_status, err_msg, completed_at, res.id, fresh_node.id, res.instance_id],
+                   WHERE "id" = $4 AND "nodeId" = $5 AND "instanceId" = $6 AND "status" = 'PENDING'
+                     AND "vmid" = $7 AND "instanceName" = $8"#,
+                db_params![next_status, err_msg, completed_at, res.id, fresh_node.id, res.instance_id,
+                           inst.vmid, inst.name.clone()],
             )
             .await?;
         if affected > 0 {
@@ -784,16 +859,21 @@ pub async fn ingest_agent_state(
         }
     }
 
+    tx.commit().await?;
+
     // Record Agent events idempotently (filtering instanceId to this node).
     let mut recorded_events = 0usize;
     for ev in payload.events {
         if let Some(iid) = ev.instance_id {
-            if !node_instances.contains_key(&iid) {
+            let Some(inst) = node_instances.get(&iid) else { continue };
+            if ev.vmid != inst.vmid || ev.name.as_deref() != Some(inst.name.as_str()) {
                 continue;
             }
         }
         let kind = match ev.kind.as_str() {
             "cpu" | "network" | "handover" => ev.kind.as_str(),
+            "disk" if fresh_node.agent_manages_disk() && ev.instance_id
+                .and_then(|id| node_instances.get(&id)).is_some_and(|i| is_vm_type(&i.r#type)) => "disk",
             _ => continue,
         };
         let action = match ev.action.as_str() {
@@ -856,8 +936,8 @@ pub async fn ingest_agent_state(
                                "updatedAt" = $3
                            WHERE "id" = $4
                              AND "protectionHandover" = 'TO_AGENT'
-                             AND "protectionGeneration" = $5"#,
-                        db_params![ver, now, now, fresh_node.id, ack.generation],
+                             AND "protectionGeneration" = $5 AND "protectionRuleVersion" = $6"#,
+                        db_params![ver, now, now, fresh_node.id, ack.generation, ack.rule_version],
                     )
                     .await?;
                 if rows > 0 {
@@ -888,13 +968,14 @@ pub async fn ingest_agent_state(
                     .execute(
                         r#"UPDATE "Node"
                            SET "protectionMode" = 'panel',
+                               "protectionDiskAgent" = FALSE,
                                "protectionHandover" = 'NONE',
                                "protectionError" = NULL,
                                "updatedAt" = $1
                            WHERE "id" = $2
                              AND "protectionHandover" = 'TO_PANEL'
-                             AND "protectionGeneration" = $3"#,
-                        db_params![now, fresh_node.id, ack.generation],
+                             AND "protectionGeneration" = $3 AND "protectionRuleVersion" = $4"#,
+                        db_params![now, fresh_node.id, ack.generation, ack.rule_version],
                     )
                     .await?;
                 if rows > 0 {
@@ -1049,6 +1130,8 @@ pub async fn get_node_protection_overview(
         .is_some_and(|h| h.capabilities.iter().any(|c| c == CAPABILITY));
     let agent_signed = node.agent_token_enc.is_some();
     let agent_version = host.as_ref().and_then(|h| h.release.clone());
+    let disk_agent_missing = node.agent_manages_disk() && agent_online
+        && !host.as_ref().is_some_and(|h| h.capabilities.iter().any(|c| c == DISK_CAPABILITY));
     let agent_last_seen = host.as_ref().map(|h| h.reported_at.clone());
 
     let inst_rows = state
@@ -1088,11 +1171,13 @@ pub async fn get_node_protection_overview(
             disk_limited_count += 1;
         }
         if rt.cpu.as_ref().is_some_and(|x| x.status == "OBSERVING")
+            || rt.disk.as_ref().is_some_and(|x| x.status == "OBSERVING")
             || rt.network.as_ref().is_some_and(|x| x.status == "OBSERVING")
         {
             observing_count += 1;
         }
         if rt.cpu.as_ref().is_some_and(|x| x.status == "ERROR")
+            || rt.disk.as_ref().is_some_and(|x| x.status == "ERROR" || x.last_error.is_some())
             || rt.network.as_ref().is_some_and(|x| x.status == "ERROR")
         {
             error_count += 1;
@@ -1120,7 +1205,7 @@ pub async fn get_node_protection_overview(
         .collect();
 
     let stale = node.agent_manages_protection()
-        && (!agent_online
+        && (!agent_online || disk_agent_missing
             || node
                 .protection_reported_at
                 .map(|t| (Utc::now() - t).num_milliseconds() > STALE_REPORT_AFTER_MS)
@@ -1131,6 +1216,8 @@ pub async fn get_node_protection_overview(
         "mode": node.protection_mode,
         "handover": node.protection_handover,
         "wireMode": wire_mode(node),
+        "diskManaged": node.agent_manages_disk(),
+        "diskAgentMissing": disk_agent_missing,
         "generation": node.protection_generation,
         "ruleVersion": node.protection_rule_version,
         "syncedVersion": node.protection_synced_version,
@@ -1138,7 +1225,8 @@ pub async fn get_node_protection_overview(
         "reportedAt": opt_iso(node.protection_reported_at),
         "lastError": node.protection_error,
         "agentOnline": agent_online,
-        "agentSupported": agent_supported && agent_signed,
+        "agentSupported": agent_supported && agent_signed
+            && host.as_ref().is_some_and(|h| matches_local_pve(h.pve.as_ref(), &node.pve_node)),
         "agentSigned": agent_signed,
         "agentVersion": agent_version,
         "agentLastSeenAt": agent_last_seen,
@@ -1174,121 +1262,75 @@ pub async fn switch_node_protection_mode(
     let agent_signed = node.agent_token_enc.is_some();
     let now = Utc::now();
 
-    if target_mode == "agent" {
-        if !agent_signed || !agent_online || !agent_supported {
+    let force_panel = force && target_mode == "panel";
+    if (node.protection_handover == "NONE" && node.protection_mode == target_mode)
+        || (!force_panel && matches!((node.protection_handover.as_str(), target_mode),
+            ("TO_AGENT", "agent") | ("TO_PANEL", "panel")))
+    {
+        return get_node_protection_overview(state, node).await;
+    }
+    if !force_panel && node.protection_handover != "NONE" {
+        return Err(AppError::conflict(t("protection.busy")));
+    }
+    let (mode, handover, reason) = if target_mode == "agent" {
+        if !agent_signed || !agent_online || !agent_supported
+            || !host.as_ref().is_some_and(|h| matches_local_pve(h.pve.as_ref(), &node.pve_node))
+        {
             return Err(AppError::conflict(t("protection.agentRequired")));
         }
-        if node.protection_mode == "agent" && node.protection_handover == "NONE" {
-            return get_node_protection_overview(state, node).await;
-        }
-        state
-            .db
-            .execute(
-                r#"UPDATE "Node"
-                   SET "protectionHandover" = 'TO_AGENT',
-                       "protectionGeneration" = "protectionGeneration" + 1,
-                       "protectionRuleVersion" = "protectionRuleVersion" + 1,
-                       "protectionError" = NULL,
-                       "updatedAt" = $1
-                   WHERE "id" = $2"#,
-                db_params![now, node.id],
-            )
-            .await?;
-        record_event(
-            &state.db,
-            EventRecord {
-                node_id: node.id,
-                instance_id: None,
-                instance_name: None,
-                vmid: None,
-                kind: "handover",
-                action: "HANDOVER",
-                source: "panel",
-                limit_value: None,
-                usage_percent: None,
-                reason: Some("Admin initiated handover to host Agent local protection"),
-                error: None,
-                event_key: None,
-                created_at: now,
-            },
-        )
-        .await;
+        ("panel", "TO_AGENT", "Admin initiated handover to host Agent local protection")
+    } else if force_panel {
+        ("panel", "NONE", "Admin forced emergency fallback to panel compatibility mode")
     } else {
-        if node.protection_mode == "panel" && node.protection_handover == "NONE" {
-            return get_node_protection_overview(state, node).await;
+        if !agent_online || !agent_supported || !agent_signed {
+            return Err(AppError::conflict(t("protection.agentOfflineRelease")));
         }
-        if force {
-            state
-                .db
-                .execute(
-                    r#"UPDATE "Node"
-                       SET "protectionMode" = 'panel',
-                           "protectionHandover" = 'NONE',
-                           "protectionGeneration" = "protectionGeneration" + 1,
-                           "protectionRuleVersion" = "protectionRuleVersion" + 1,
-                           "protectionError" = NULL,
-                           "updatedAt" = $1
-                       WHERE "id" = $2"#,
-                    db_params![now, node.id],
-                )
-                .await?;
-            record_event(
-                &state.db,
-                EventRecord {
-                    node_id: node.id,
-                    instance_id: None,
-                    instance_name: None,
-                    vmid: None,
-                    kind: "handover",
-                    action: "HANDOVER",
-                    source: "panel",
-                    limit_value: None,
-                    usage_percent: None,
-                    reason: Some("Admin forced emergency fallback to panel compatibility mode"),
-                    error: None,
-                    event_key: None,
-                    created_at: now,
-                },
-            )
-            .await;
-        } else {
-            if !agent_online {
-                return Err(AppError::conflict(t("protection.agentOfflineRelease")));
-            }
-            state
-                .db
-                .execute(
-                    r#"UPDATE "Node"
-                       SET "protectionHandover" = 'TO_PANEL',
-                           "protectionGeneration" = "protectionGeneration" + 1,
-                           "protectionRuleVersion" = "protectionRuleVersion" + 1,
-                           "protectionError" = NULL,
-                           "updatedAt" = $1
-                       WHERE "id" = $2"#,
-                    db_params![now, node.id],
-                )
-                .await?;
-            record_event(
-                &state.db,
-                EventRecord {
-                    node_id: node.id,
-                    instance_id: None,
-                    instance_name: None,
-                    vmid: None,
-                    kind: "handover",
-                    action: "HANDOVER",
-                    source: "panel",
-                    limit_value: None,
-                    usage_percent: None,
-                    reason: Some("Admin requested graceful release from Agent back to panel mode"),
-                    error: None,
-                    event_key: None,
-                    created_at: now,
-                },
-            )
-            .await;
-        }
+        ("agent", "TO_PANEL", "Admin requested graceful release from Agent back to panel mode")
+    };
+
+    let disk_agent = if target_mode == "agent" {
+        host.as_ref().is_some_and(|h| h.capabilities.iter().any(|c| c == DISK_CAPABILITY))
+    } else {
+        !force_panel && node.agent_manages_disk()
+    };
+    let mut tx = state.db.begin().await?;
+    let updated = tx.execute(
+        r#"UPDATE "Node"
+           SET "protectionMode" = $1, "protectionHandover" = $2,
+               "protectionDiskAgent" = $8,
+               "protectionGeneration" = "protectionGeneration" + 1,
+               "protectionRuleVersion" = "protectionRuleVersion" + 1,
+               "protectionError" = NULL, "updatedAt" = $3
+           WHERE "id" = $4 AND "protectionGeneration" = $5
+             AND "protectionHandover" = $6 AND "protectionMode" = $7"#,
+        db_params![mode, handover, now, node.id, node.protection_generation,
+                   node.protection_handover.clone(), node.protection_mode.clone(), disk_agent],
+    ).await?;
+    if updated != 1 {
+        return Err(AppError::conflict(t("protection.busy")));
     }
+    if force_panel {
+        tx.execute(
+            r#"UPDATE "ProtectionCommand" SET "status" = 'CANCELLED', "completedAt" = $1
+               WHERE "nodeId" = $2 AND "status" = 'PENDING'"#,
+            db_params![now, node.id],
+        ).await?;
+    } else if tx.query_opt(
+        r#"SELECT "id" FROM "ProtectionCommand" WHERE "nodeId" = $1 AND "status" = 'PENDING' LIMIT 1"#,
+        db_params![node.id],
+    ).await?.is_some() {
+        return Err(AppError::conflict(t("protection.busy")));
+    }
+    tx.commit().await?;
+    record_event(
+        &state.db,
+        EventRecord {
+            node_id: node.id, instance_id: None, instance_name: None, vmid: None,
+            kind: "handover", action: "HANDOVER", source: "panel",
+            limit_value: None, usage_percent: None, reason: Some(reason),
+            error: None, event_key: None, created_at: now,
+        },
+    ).await;
 
     let fresh = find_node_by_id(&state.db, node.id)
         .await?
@@ -1305,6 +1347,8 @@ pub async fn get_instance_protection_detail(
     let agent_online = host.as_ref().is_some_and(|h| h.online);
     let rules = parse_rules(inst.resource_protection.as_ref());
     let rt = ProtectionRuntime::from_json(inst.protection_runtime.as_ref());
+    let disk_agent_missing = node.agent_manages_disk() && is_vm_type(&inst.r#type) && agent_online
+        && !host.as_ref().is_some_and(|h| h.capabilities.iter().any(|c| c == DISK_CAPABILITY));
 
     let pending_cmds: Vec<Value> = state
         .db
@@ -1362,18 +1406,23 @@ pub async fn get_instance_protection_detail(
                      res_rt: Option<&ResourceRuntime>,
                      normal_limit: Option<i32>|
      -> Value {
-        let pending_release = pending_cmds.iter().any(|c| {
+        let local = if kind == "disk" {
+            node.agent_manages_disk() && is_vm_type(&inst.r#type)
+        } else {
+            agent_managed
+        };
+        let pending_release = local && pending_cmds.iter().any(|c| {
             let k = c.get("kind").and_then(|v| v.as_str()).unwrap_or("");
             k == kind || k == "all"
         });
         let status = if pending_release {
             "RESTORING".to_string()
+        } else if waiting_sync && local && rule.is_some_and(|x| x.enabled) && cap.is_none() {
+            "WAITING_SYNC".to_string()
         } else if let Some(r) = res_rt {
             r.status.clone()
         } else if cap.is_some() {
             "LIMITED".to_string()
-        } else if waiting_sync && kind != "disk" && rule.is_some_and(|x| x.enabled) {
-            "WAITING_SYNC".to_string()
         } else {
             "NORMAL".to_string()
         };
@@ -1381,13 +1430,15 @@ pub async fn get_instance_protection_detail(
             "enabled": rule.is_some_and(|x| x.enabled),
             "rule": rule,
             "status": status,
-            "source": res_rt.map(|r| r.source.as_str()).unwrap_or(if kind == "disk" || !agent_managed { "panel" } else { "agent" }),
+            "source": if local { "agent" } else { "panel" },
             "usagePercent": res_rt.and_then(|r| r.usage_percent),
             "currentMbps": res_rt.and_then(|r| r.current_mbps),
+            "diskRates": res_rt.and_then(|r| r.disk_rates),
             "observingSince": res_rt.and_then(|r| r.observing_since),
             "triggeredAt": res_rt.and_then(|r| r.triggered_at),
             "until": cap.map(|c| c.until).or_else(|| res_rt.and_then(|r| r.until)),
             "appliedLimit": cap.map(|c| c.limit).or_else(|| res_rt.and_then(|r| r.applied_limit)),
+            "effectiveLimit": res_rt.filter(|_| agent_managed && cap.is_some()).and_then(|r| r.effective_limit),
             "normalLimit": normal_limit,
             "reason": res_rt.and_then(|r| r.reason.as_deref()),
             "lastError": res_rt.and_then(|r| r.last_error.as_deref()),
@@ -1403,6 +1454,7 @@ pub async fn get_instance_protection_detail(
         "mode": node.protection_mode,
         "handover": node.protection_handover,
         "agentOnline": agent_online,
+        "diskAgentMissing": disk_agent_missing,
         "stale": stale,
         "waitingSync": waiting_sync,
         "ruleVersion": node.protection_rule_version,
@@ -1430,8 +1482,18 @@ pub async fn request_manual_release(
     let now = Utc::now();
     let agent_managed = node.agent_manages_protection();
 
-    // Panel directly releases disk, or CPU/network when node is in panel compatibility mode.
-    let panel_release_disk = matches!(kind, "disk" | "all") && inst.protection_state.disk.is_some();
+    let disk_agent = node.agent_manages_disk() && is_vm_type(&inst.r#type);
+    if agent_managed && (kind != "disk" || disk_agent) {
+        if node.protection_handover != "NONE" {
+            return Err(AppError::conflict(t("protection.busy")));
+        }
+        let host = get_host_report(&state.kv, node.id).await;
+        if !host.as_ref().is_some_and(|h| h.online && h.capabilities.iter().any(|c| c == CAPABILITY)
+            && (!disk_agent || !matches!(kind, "disk" | "all") || h.capabilities.iter().any(|c| c == DISK_CAPABILITY))) {
+            return Err(AppError::conflict(t("protection.agentOfflineReleaseCmd")));
+        }
+    }
+    let panel_release_disk = !disk_agent && matches!(kind, "disk" | "all") && inst.protection_state.disk.is_some();
     let panel_release_cpu = !agent_managed && matches!(kind, "cpu" | "all") && inst.protection_state.cpu.is_some();
     let panel_release_net = !agent_managed && matches!(kind, "network" | "all") && inst.protection_state.network.is_some();
 
@@ -1574,15 +1636,7 @@ pub async fn request_manual_release(
                 )
                 .await;
             }
-            let st_val = (!saved_state.is_empty()).then(|| json!(saved_state));
-            let rt_val = json!(saved_rt);
-            state
-                .db
-                .execute(
-                    r#"UPDATE "Instance" SET "protectionState" = $1, "protectionRuntime" = $2 WHERE "id" = $3 AND "nodeId" = $4"#,
-                    db_params![st_val, rt_val, inst.id, node.id],
-                )
-                .await?;
+            save_panel_state(state, inst, &saved_state, &saved_rt, !agent_managed).await?;
             last_err = None;
             break;
         }
@@ -1591,11 +1645,12 @@ pub async fn request_manual_release(
         }
     }
 
-    // For Agent-managed CPU/network: issue a signed command and wait for Agent execution confirmation!
+    // For Agent-managed resources, wait for confirmation of the signed command.
     let agent_release_kind = if agent_managed {
         match kind {
             "cpu" => Some("cpu"),
             "network" => Some("network"),
+            "disk" if disk_agent => Some("disk"),
             "all" => Some("all"),
             _ => None,
         }
@@ -1604,13 +1659,22 @@ pub async fn request_manual_release(
     };
 
     if let Some(akind) = agent_release_kind {
-        let host = get_host_report(&state.kv, node.id).await;
-        if !host.as_ref().is_some_and(|h| h.online) {
-            return Err(AppError::conflict(t("protection.agentOfflineReleaseCmd")));
+        let mut tx = state.db.begin().await?;
+        let updated = tx.execute(
+            r#"UPDATE "Node" SET "protectionRuleVersion" = "protectionRuleVersion" + 1
+               WHERE "id" = $1 AND "protectionGeneration" = $2 AND "protectionMode" = 'agent'
+                 AND "protectionHandover" = 'NONE'"#,
+            db_params![node.id, node.protection_generation],
+        ).await?;
+        if updated != 1 || tx.query_opt(
+            r#"SELECT "id" FROM "ProtectionCommand" WHERE "nodeId" = $1 AND "instanceId" = $2
+               AND "status" = 'PENDING' AND ("kind" = $3 OR "kind" = 'all' OR $3 = 'all') LIMIT 1"#,
+            db_params![node.id, inst.id, akind],
+        ).await?.is_some() {
+            return Err(AppError::conflict(t("protection.busy")));
         }
         let cmd_id = format!("rel_{}", random_token(12));
-        state
-            .db
+        tx
             .execute(
                 r#"INSERT INTO "ProtectionCommand"
                    ("id", "nodeId", "instanceId", "vmid", "instanceName", "kind", "action", "status", "requestedBy", "createdAt")
@@ -1627,7 +1691,7 @@ pub async fn request_manual_release(
                 ],
             )
             .await?;
-        bump_node_version(&state.db, node.id).await;
+        tx.commit().await?;
         return Ok(json!({
             "status": "PENDING",
             "via": "agent",
@@ -1896,13 +1960,14 @@ async fn save_panel_state(
     runtime: &ProtectionRuntime,
     panel_cpu_net: bool,
 ) -> Result<(), AppError> {
+    let mut tx = state.db.begin().await?;
     // When Agent manages CPU/network, reload current DB state and ONLY update the disk slice
     // so concurrent Agent CPU/network reports are never clobbered.
     let (merged_caps, merged_rt) = if !panel_cpu_net {
-        let fresh = state
-            .db
+        let lock = if tx.is_sqlite() { "" } else { " FOR UPDATE" };
+        let fresh = tx
             .query_opt(
-                r#"SELECT "protectionState", "protectionRuntime" FROM "Instance" WHERE "id" = $1 AND "nodeId" = $2 AND "vmid" = $3"#,
+                &format!(r#"SELECT "protectionState", "protectionRuntime" FROM "Instance" WHERE "id" = $1 AND "nodeId" = $2 AND "vmid" = $3{lock}"#),
                 db_params![inst.id, inst.node_id, inst.vmid],
             )
             .await?
@@ -1917,18 +1982,21 @@ async fn save_panel_state(
     };
     let value = (!merged_caps.is_empty()).then(|| json!(merged_caps));
     let rt_val = json!(merged_rt);
-    let affected = state
-        .db
+    let affected = tx
         .execute(
             r#"UPDATE "Instance"
                SET "protectionState" = $1, "protectionRuntime" = $2
-               WHERE "id" = $3 AND "nodeId" = $4 AND "vmid" = $5"#,
-            db_params![value, rt_val, inst.id, inst.node_id, inst.vmid],
+               WHERE "id" = $3 AND "nodeId" = $4 AND "vmid" = $5
+                 AND EXISTS (SELECT 1 FROM "Node" WHERE "id" = $4
+                      AND (("protectionMode" = 'panel' AND "protectionHandover" = 'NONE')
+                        OR (NOT $6 AND NOT "protectionDiskAgent")))"#,
+            db_params![value, rt_val, inst.id, inst.node_id, inst.vmid, panel_cpu_net],
         )
         .await?;
     if affected != 1 {
         return Err(AppError::conflict("Instance moved during protection update"));
     }
+    tx.commit().await?;
     Ok(())
 }
 
@@ -1956,6 +2024,7 @@ fn panel_resource_runtime(
     };
     ResourceRuntime {
         status: status.to_string(),
+        disk_rates: None,
         source: "panel".to_string(),
         usage_percent: Some((usage_pct * 10.0).round() / 10.0),
         current_mbps: current_mbps.map(|v| (v * 100.0).round() / 100.0),
@@ -1963,6 +2032,7 @@ fn panel_resource_runtime(
         triggered_at,
         until: cap.map(|c| c.until),
         applied_limit: cap.map(|c| c.limit),
+        effective_limit: None,
         normal_limit,
         reason: None,
         last_error: None,
@@ -1980,6 +2050,9 @@ pub(super) async fn collect(
     host: Option<[Option<f64>; 2]>,
 ) -> Result<(), AppError> {
     let panel_cpu_net = node.panel_manages_cpu_net_protection();
+    if node.agent_manages_disk() {
+        return Ok(());
+    }
     let old = &inst.protection_state;
     let raw_rules = parse_rules(inst.resource_protection.as_ref());
     // When Agent owns CPU/network (or during handover), panel MUST ONLY evaluate disk!
@@ -2178,6 +2251,12 @@ pub(super) async fn collect(
         save_panel_state(state, inst, &pending, &next_rt, panel_cpu_net).await?;
     }
     if !changes.is_empty() {
+        if !find_node_by_id(&state.db, node.id).await?.is_some_and(|n|
+            !n.agent_manages_disk() && (!panel_cpu_net || n.panel_manages_cpu_net_protection())
+                && n.protection_generation == node.protection_generation
+        ) {
+            return Ok(());
+        }
         pve.update_config(&rf, changes, &[]).await?;
     }
     if desired != pending || disk_changed || cpu_net_changed {
